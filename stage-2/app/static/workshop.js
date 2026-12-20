@@ -81,67 +81,66 @@ function cut(path) {
   c.restore();
 }
 
-const fuzz=document.createElement("canvas");
-fuzz.width=fuzz.height=96;
-const f=fuzz.getContext("2d");
-for(let i=0;i<2800;i++) {
-  f.fillStyle=i%2 ? "#fff2" : "#02042033";
-  f.fillRect((i*73.71)%96,(i*i*8.16+i*3.55)%96,1+i%3,.9);
+const parts={};
+const partNames=[
+  "product-body","verify-body","lead-glove",
+  ...["product","audit","verify","lead"].flatMap(name=>[name+"-upper",name+"-forearm"])
+];
+
+// Map the centre line of a transparent sleeve to the two joints. The
+// rounded end overlaps the pivot and the cuff extends into the glove.
+// Padding is measured on the original PNGs, in fractions of the image.
+function segment(image,x,y,tx,ty,width,upper) {
+  const dx=tx-x, dy=ty-y;
+  const length=Math.hypot(dx,dy);
+  const top=upper ? .14 : .075;
+  const bottom=upper ? .93 : .94;
+  const overlap=width*.48;
+  const h=(length+overlap+width*.22)/(bottom-top);
+  const w=width/(upper ? .70 : .66);
+  pose(x,y,Math.atan2(dy,dx)-Math.PI/2,()=>{
+    c.drawImage(image,-w/2,-overlap-top*h,w,h);
+  });
 }
-const grain=c.createPattern(fuzz,"repeat");
-function textile(path,color) {
-  fill(path,color);
-  fill(path,grain);
-}
-function sleeve(x,y,ex,ey,hx,hy,color,width,stitch) {
-  const path=`M${x} ${y} L${ex} ${ey} L${hx} ${hy}`;
-  line(path,"#140c29",width+5);
-  line(path,color,width);
-  line(path,grain,width);
-  line(path,"#ffffff1c",width*.6);
-  line(path,stitch,2,[6,6]);
+function sleeve(name,x,y,ex,ey,hx,hy,width) {
+  segment(parts[name+"-upper"],x,y,ex,ey,width,true);
+  segment(parts[name+"-forearm"],ex,ey,hx,hy,width*.96,false);
 }
 function base() {
+  c.imageSmoothingQuality="high";
   c.drawImage(room,0,0);
-  textile("M111 720 L314 721 331 805 91 805Z","#16162a");
+
+  // Continue Core's own dark apron underneath the isolated torch.
   pose(25,78,0,()=>{
     c.scale(.9,.9);
-    cut("M48 753 Q-2 718 41 646 L70 613 94 573 124 548 89 563 Q126 392 253 426 Q315 440 314 534 L300 531 335 610 Q426 706 321 794 L311 784 268 754 277 715 220 713 171 682 160 704 174 746 152 774 119 781 95 760 Z");
+    c.save();
+    c.clip(new Path2D("M77 740 L135 674 308 680 336 782 323 810 97 810Z"));
+    for(let y=669;y<810;y+=20) {
+      for(let x=72;x<340;x+=54) c.drawImage(workers,165,665,54,20,x,y,54,20);
+    }
+    c.restore();
+    cut("M45 751 Q-3 718 41 646 L70 613 94 573 124 548 89 563 Q126 392 253 426 Q315 440 314 534 L300 531 335 610 Q426 706 321 794 Q282 783 268 754 L287 709 244 696 220 700 194 688 171 682 160 704 Q190 746 152 774 L125 783 95 760 Z");
+    cut("M137 724 L159 699 169 701 Q180 681 202 695 L222 715 235 749 225 741 201 718 Q188 700 170 718 L154 735Z");
   });
-  line("M163 755 L187 714 Q200 698 215 723 L244 763","#42283a",15);
-  line("M163 755 L187 714 Q200 698 215 723 L244 763","#efa54c",5);
 
-  // Continuous apron behind Product's moving sleeves.
-  textile("M453 805 L456 662 Q457 622 489 604 L518 609 Q544 626 545 680 L552 806Z","#b04c8b");
-  textile("M462 805 L461 663 Q504 682 542 665 L547 805Z","#512d58");
-  for(const x of [465,530]) {
-    line(`M${x-9} 632 L${x} 684`,"#126272",22);
-    line(`M${x-9} 632 L${x} 684`,"#38d1ce",13);
-    oval(x,677,9,9,"#794018");
-    oval(x,675,7,7,"#ffb52d");
-    oval(x-2,673,3,3,"#ffeab9");
-  }
-  line("M461 756 Q500 765 541 755","#007b7b",21);
-  line("M461 751 Q500 760 541 750","#78f2da",2,[6,5]);
-  oval(484,758,10,10,"#f3a936");
-  cut("M373 474 L464 470 Q473 431 504 431 Q534 432 537 470 L599 472 612 431 616 446 609 472 626 476 613 501 603 507 588 543 579 540 498 637 388 503Z");
+  // The complete torso always remains behind the articulated arms.
+  // Use the stitched waist strap and brass fasteners from the wide shot.
+  c.drawImage(parts["product-body"],359,333,282,514);
+  for(let x=438;x<560;x+=12) c.drawImage(workers,474,759,13,12,x,750,12,16);
+  for(const x of [437,546]) c.drawImage(workers,454,752,19,19,x,748,19,19);
 
-  pose(8,0,0,()=>cut("M689 795 Q641 735 632 701 Q615 652 673 629 Q663 484 766 453 Q805 367 847 453 Q923 474 921 611 L930 749 Q929 796 885 802 L868 802 824 760 768 802Z"));
-  textile("M760 804 L761 777 Q815 787 883 768 L896 805Z","#421d44");
-  line("M764 780 Q820 791 884 770","#c578ba",2,[6,5]);
+  // Fill beneath Audit's vest from the unobstructed left hem. The
+  // illustration's baked-in conveyor star is excluded from the cut.
+  pose(8,0,0,()=>{
+    c.drawImage(workers,711,769,53,34,719,768,166,37);
+    cut("M689 795 Q641 735 632 701 Q615 652 673 629 Q663 484 766 453 Q805 367 847 453 Q923 474 921 611 L930 749 Q929 796 885 802 L882 788 847 778 829 761 807 779 770 788 764 798Z");
+  });
 
-  // Preserve Verify's original lens and opposite hand. Restore the
-  // entire blue body and its stitched chevron below the moving stamp.
-  pose(31,0,0,()=>{
-    cut("M1019 650 L1045 542 Q1064 485 1117 470 Q1156 408 1192 470 Q1283 489 1291 658 L1260 735 1028 704Z");
-    textile("M1025 631 Q991 793 1139 803 L1208 802 Q1302 789 1297 646 Q1258 616 1162 628 Q1090 607 1025 631Z","#1e4173");
-    line("M1019 660 Q1014 787 1139 793 L1206 792 Q1288 784 1290 666","#68dfeb",3,[8,7]);
-    const stripe="M1083 677 L1106 703 1139 665 1175 705 1206 665 1234 698 1256 674";
-    line(stripe,"#542f2c",30);
-    line(stripe,"#f6d7b4",25);
-    line(stripe,grain,24);
-    line(stripe,"#b88a66",2,[4,5]);
-    cut("M1240 614 L1256 602 1278 642 Q1322 633 1324 680 Q1325 724 1283 714 L1250 685 1257 653Z");
+  // The chevron, face and stitched blue body are one uncut image.
+  // The lens, handle and right glove come from the same original grip.
+  c.drawImage(parts["verify-body"],1042,342,288,493);
+  pose(17,5,0,()=>{
+    cut("M1156 567 C1156 504 1251 508 1257 570 Q1279 582 1259 595 L1250 604 1271 644 Q1317 631 1324 680 Q1325 724 1283 714 L1250 685 1257 653 1237 610 C1204 634 1154 606 1156 567Z");
   });
 
   // Only star-free strips of the original belt are used.
@@ -223,12 +222,12 @@ function polish(t,x) {
   const wipe=(1-Math.cos(clamp((t-1.51)/.5)*Math.PI*4))/2;
   const y=789-119*lift;
   const left=mix(471,533,grip)+36*wipe;
-  const right=mix(560,605,grip);
+  const right=mix(580,605,grip);
   const ly=mix(707,y+1,grip)-13*wipe;
-  const ry=mix(711,y+12,grip);
+  const ry=mix(687,y+12,grip);
   shadow(x,789-y);
-  sleeve(456,647,419,725,left,ly,"#a8407c",29,"#fbb1da");
-  sleeve(542,647,568,728,right,ry,"#982e72",28,"#fbb1da");
+  sleeve("product",451,662,417+20*grip,738,left-26,ly+13,32);
+  sleeve("product",549,662,555,741,right+6,ry+17,32);
   workpiece(x,y,1,lift);
   pose(left,ly,0,()=>{
     c.scale(.68,.72);
@@ -241,7 +240,7 @@ function polish(t,x) {
 function seal(t) {
   const press=pulse(t,2.28,2.64,2.8,3.06);
   const x=mix(974,886,press), y=mix(591,783,press);
-  sleeve(918,628,954,666,x+12,y-45,"#712865",40,"#e39ed7");
+  sleeve("audit",918,628,956,674,x+12,y-44,43);
   pose(x,y,.12*(1-press),()=>{
     c.scale(.84,.84);
     c.translate(-967,-600);
@@ -256,7 +255,7 @@ function check(t) {
   const x=mix(1132,1206,press), y=mix(722,784,press);
   // Fixed shoulder. The isolated glove moves with the stamp.
   const angle=1.92-.84*press;
-  sleeve(1073,641,1073+72*Math.cos(angle),641+72*Math.sin(angle),x-32,y-53,"#224a81",41,"#72e7ee");
+  sleeve("verify",1082,641,1082+72*Math.cos(angle),641+72*Math.sin(angle),x-52,y-37,47);
   pose(x,y,.31*press,()=>{
     c.scale(.9,.9);
     c.translate(-1107,-734);
@@ -282,10 +281,9 @@ function launch(t) {
   const rise=swing*swing*(2-swing);
   const hx=mix(mix(1530,1526,approached)+62*Math.sin(rise*1.97),1530,retract);
   const hy=mix(mix(603,789,approached)-418*rise,603,retract);
-  const ex=mix(1515+110*Math.sin(rise*2),1515,retract);
-  const ey=mix(mix(606,648,reach)-93*rise,606,retract);
-  sleeve(1431+reach*28,502,ex,ey,hx-14,hy+13,"#0e2552",31,"#ffcd63");
-  oval(hx-13,hy+16,29,23,"#162755");
+  const ex=mix(1460+25*reach+164*ease(rise,0,.6)-44*ease(rise,.7,1),1460,retract);
+  const ey=mix(659-14*reach-139*rise,659,retract);
+  sleeve("lead",1431+reach*28,502,ex,ey,hx-18,hy+22,36);
   if(t<4.97){
     const x=t<4.44?1526:hx, y=t<4.44?789:hy;
     shadow(x,789-y);
@@ -296,14 +294,10 @@ function launch(t) {
     workpiece(fx,fy,3,1,-.2+u*2,1-ease(u,.64,1));
     light(1517,88,130,"#69c8ff",pulse(u,.5,.9,.91,1));
   }
-  pose(hx-15,hy+26,-.2*rise,()=>{
-    for(let i=0;i<3;i++) {
-      const dx=10*i;
-      const path=`M${dx-12} -2 q${6+7*i} ${10-29*grasp} ${18-7*grasp} ${-3-21*grasp+2*i}`;
-      line(path,"#080f28",13);
-      line(path,"#284277",10);
-      line(path,grain,9);
-    }
+  // Rotate the original gloved fingers over the workpiece, pivoting
+  // at the cuff. Opening the grip exposes the star before free flight.
+  pose(hx-18,hy+25,-.12-.72*grasp-.13*rise,()=>{
+    c.drawImage(parts["lead-glove"],-10,-28,58,58);
   });
 }
 function frame(t) {
@@ -348,8 +342,10 @@ async function load(name) {
   await image.decode();
   return image;
 }
-Promise.all(["workshop","workshop-five","felt-star-hd"].map(load)).then(images=>{
+const sources=["workshop","workshop-five","felt-star-hd",...partNames.map(name=>"parts/"+name)];
+Promise.all(sources.map(load)).then(images=>{
   [room,workers,felt]=images;
+  partNames.forEach((name,i)=>{parts[name]=images[3+i];});
   base();
   update();
 }).catch(()=>{document.getElementById("artError").hidden=false;});

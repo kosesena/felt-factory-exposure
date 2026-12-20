@@ -34,6 +34,8 @@ Each installation nominates its best fixing target, favoring newer releases on a
 
 ## Artwork and reference materials
 
-The supplied Felt Factory design pack provided `SKILL.md` and `references/workshop.md` for the layout, crew roles, accessibility and motion guidance. The additional design principles, typography and animation principles references were unavailable. No pose frames or standalone puppet parts are used.
+The supplied Felt Factory design pack provided `SKILL.md` and `references/workshop.md` for the layout, crew roles, accessibility and motion guidance. The additional design principles, typography and animation principles references were unavailable. No pose frames are used.
 
-The six unchanged PNGs in `app/static/art/` are the local visual inputs. `team-room.png` is the panorama. `crew.png` and `audit.png` supply static portraits. The canvas combines clipped details from `workshop-five.png` with the empty interior in `workshop.png`, drawn sleeves, hand motion, shadows and tools. `felt-star-hd.png` supplies the Galaxy stars and workshop workpieces.
+The six original PNGs at the top of `app/static/art/` supply the scenes and portraits. `team-room.png` is the panorama. `crew.png` and `audit.png` supply static portraits. The canvas combines clipped workers, tools and conveyor details from `workshop-five.png` with the empty interior in `workshop.png`. `felt-star-hd.png` supplies the Galaxy stars and workshop workpieces.
+
+Eleven unchanged PNGs under `app/static/art/parts/` supply the moving puppets. `product-body.png` and `verify-body.png` keep complete torsos behind the tools. Each of Product, Audit, Verify and Lead uses a matching pair of upper and lower sleeves (`product-upper.png`, `product-forearm.png`, `audit-upper.png`, `audit-forearm.png`, `verify-upper.png`, `verify-forearm.png`, `lead-upper.png`, `lead-forearm.png`). `lead-glove.png` rotates at the cuff during the catch and throw. The animation coordinates their movement with the belt, star shadows, weld light and imprints.
