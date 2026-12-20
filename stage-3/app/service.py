@@ -19,6 +19,7 @@ from app.store import dumps
 from app.versions import ECOSYSTEMS, ecosystem_of, parse
 
 _LIMIT = re.compile(r"[0-9]{1,9}")
+_DAY = re.compile(r"[0-9]{1,4000}")
 EXPORT_INTERVAL = 0.1  # seconds between export builds, at least
 
 
@@ -31,6 +32,11 @@ def parse_json(raw):
         return json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         raise v.invalid("malformed JSON body") from None
+
+
+def _params(query):
+    """Query parameters; of a repeated one, the first."""
+    return {k: values[0] for k, values in parse_qs(query, keep_blank_values=True).items()}
 
 
 def _header_text(value):
@@ -53,8 +59,36 @@ def _package_version(item):
     parse(ecosystem_of(item), item["version"])
 
 
+def _range(item, ecosystem):
+    v.fields(item, ("introduced", "fixed"))
+    introduced, fixed = (
+        None if item[name] is None else parse(ecosystem, item[name])
+        for name in ("introduced", "fixed")
+    )
+    if introduced is not None and fixed is not None and introduced >= fixed:
+        raise v.invalid("introduced must be older than fixed")
+
+
 def _release_body(body):
-    """Releases and yanks take the same body."""
+    v.fields(body, ("package", "version", "day"), ("ecosystem", "requires"))
+    _package_version(body)
+    _day(body)
+    if "requires" in body:
+        requires = v.array(body["requires"])
+        if len(requires) > 10:
+            raise v.invalid("at most 10 requirements")
+        ecosystem = ecosystem_of(body)
+        named = {body["package"]}  # a release cannot require its own package
+        for item in requires:
+            v.fields(item, ("package", "range"))
+            name = v.matching(item["package"], v.NAME)
+            if name in named:
+                raise v.invalid("a requirement names another package, once")
+            named.add(name)
+            _range(item["range"], ecosystem)
+
+
+def _yank_body(body):
     v.fields(body, ("package", "version", "day"), ("ecosystem",))
     _package_version(body)
     _day(body)
@@ -73,13 +107,7 @@ def _advisory_body(body):
     if not 1 <= len(ranges) <= 10:
         raise v.invalid("1 to 10 ranges")
     for item in ranges:
-        v.fields(item, ("introduced", "fixed"))
-        introduced, fixed = (
-            None if item[name] is None else parse(ecosystem, item[name])
-            for name in ("introduced", "fixed")
-        )
-        if introduced is not None and fixed is not None and introduced >= fixed:
-            raise v.invalid("introduced must be older than fixed")
+        _range(item, ecosystem)
     v.integer(body["severity"], 0, 100)
     v.integer(body["likelihood"], 0, 1000)
     _day(body)
@@ -160,6 +188,7 @@ def _release(state, subject, body):
         "package": body["package"],
         "version": body["version"],
         "day": body["day"],
+        "requires": body.get("requires", []),
     }
     return 201, event, lambda: {"release": view}
 
@@ -170,7 +199,7 @@ def _yank(state, subject, body):
     release = state.releases.get(package, {}).get(parse(ecosystem, body["version"]))
     if release is None:
         raise _conflict("unknown_release")
-    text, _, yanked = release
+    text, yanked = release[0], release[2]
     if yanked:
         raise _conflict("already_yanked")
     event = {"type": "yank", **body}
@@ -269,7 +298,7 @@ class Service:
         self.routes = [
             ("POST", ("tokens",), ("ops",), None, (_token_body, _token)),
             ("POST", ("releases",), ("feed",), None, (_release_body, _release)),
-            ("POST", ("yanks",), ("feed",), None, (_release_body, _yank)),
+            ("POST", ("yanks",), ("feed",), None, (_yank_body, _yank)),
             ("POST", ("advisories",), ("feed",), None, (_advisory_body, _advisory)),
             ("GET", ("advisories", None), ("ops",), "advisory", self._get_advisory),
             ("POST", ("advisories", None, "exploited"), ("feed",), "advisory",
@@ -414,17 +443,28 @@ class Service:
             raise v.not_found()
         return {"advisory": state.advisory_view(advisory_id)}
 
+    def _as_of(self, params):
+        """The day to read back to, or None for the present."""
+        text = params.get("as_of")
+        if text is None:
+            return None
+        state = self.store.state
+        if not _DAY.fullmatch(text) or not state.floor <= int(text) <= state.day:
+            raise v.invalid("as_of is a recorded day up to the highest accepted day")
+        return int(text)
+
     def _get_deployment(self, caller, deployment_id, query):
-        if not _owns(self.store.state, caller, deployment_id):
+        state = self.store.state
+        if not _owns(state, caller, deployment_id):
             raise v.not_found()
-        return {"deployment": self.store.state.deployment_view(deployment_id)}
+        return {"deployment": state.deployment_view(deployment_id, self._as_of(_params(query)))}
 
     def _get_summary(self, caller, path_id, query):
-        return self.store.state.summary()
+        return self.store.state.summary(self._as_of(_params(query)))
 
     def _get_exposures(self, caller, path_id, query):
         state = self.store.state
-        params = {k: values[0] for k, values in parse_qs(query, keep_blank_values=True).items()}
+        params = _params(query)
         wanted = params.get("deployment_id")
         if wanted is not None and not _owns(state, caller, wanted):
             raise v.not_found()
@@ -440,6 +480,9 @@ class Service:
             after = tuple(after.split("/"))
             if len(after) != 2 or not all(v.ID.fullmatch(part) for part in after):
                 raise v.invalid("after is <deployment_id>/<advisory_id>")
+        as_of = self._as_of(params)
+        if as_of == state.day:
+            as_of = None  # the end of the highest day is the present
 
         page = []
         for deployment_id in state.order if wanted is None else (wanted,):
@@ -447,12 +490,17 @@ class Service:
                 continue
             if not _owns(state, caller, deployment_id):
                 continue
-            ids = state.open_ids(deployment_id, ecosystem)
+            if as_of is None:
+                ids = state.open_ids(deployment_id, ecosystem)
+            else:
+                ids = state.ever_ids(deployment_id, ecosystem)
             start = 0
             if after is not None and deployment_id == after[0]:
                 start = bisect_right(ids, after[1])
             for index in range(start, len(ids)):
+                if as_of is not None and state.open_at(deployment_id, ids[index], as_of) is None:
+                    continue
                 if len(page) == limit:
                     return {"exposures": page, "has_more": True}
-                page.append(state.exposure_view(deployment_id, ids[index]))
+                page.append(state.exposure_view(deployment_id, ids[index], as_of))
         return {"exposures": page, "has_more": False}

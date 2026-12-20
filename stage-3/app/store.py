@@ -1,9 +1,9 @@
 """Durable storage and state transfer.
 
-The journal is a text file of JSON lines: a base snapshot, then one line for
-each completed keyed request, holding its response and the change it made. A
-line is written and synced before the response is sent. A line cut short by a
-kill was never answered and is dropped on load.
+The journal is a text file of JSON lines: a base snapshot with its history,
+then one line for each completed keyed request, holding its response and the
+change it made. A line is written and synced before the response is sent. A
+line cut short by a kill was never answered and is dropped on load.
 
 A reply is [caller, key, path, body digest, status, response text].
 
@@ -11,9 +11,9 @@ An export is compressed, because up to 50 clients may fetch it at once, and
 signed, so that only a document this service produced is imported. It is built
 in two steps so that requests making changes barely wait for it: capture()
 copies what is needed under the service lock, build() works on the copy. The
-replies are compressed once, as they are remembered, not at each export.
+replies and the history only grow, and are compressed once, as they do.
 
-An export of the stage-1 service is also accepted.
+Exports of the stage-1 and stage-2 services are also accepted.
 """
 
 import base64
@@ -23,10 +23,12 @@ import json
 import os
 import zlib
 
-from app.state import State, upgrade_stage1
+from app.state import State, upgrade_stage1, upgrade_stage2
+from app.stream import Stream
 from app import validate as v
 
-FORMAT = "exposure-state-4"
+FORMAT = "exposure-state-5"
+STAGE_2_FORMAT = "exposure-state-4"
 STAGE_1_FORMAT = "exposure-state-3"
 # Fixed so that any instance of this service accepts another's export.
 _EXPORT_KEY = b"exposure-state-transfer-v1"
@@ -83,19 +85,13 @@ class Store:
     def _clear(self, state):
         self.state = state
         self.replies = {}
-        # The replies of an export, comma separated, compressed as they come.
-        self._packer = zlib.compressobj(1)
-        self._packed = []
-        self._separator = b""
+        self._reply_stream = Stream()  # the replies as an export carries them
         self.version += 1
 
     def _remember(self, reply, line):
         caller, key, path, body_digest, status, response = reply
         self.replies[(caller, key)] = (path, body_digest, status, response)
-        chunk = self._packer.compress(self._separator + line.encode("ascii"))
-        if chunk:
-            self._packed.append(chunk)
-        self._separator = b","
+        self._reply_stream.add(line)
         self.version += 1
 
     def _open(self):
@@ -114,7 +110,7 @@ class Store:
                 except ValueError:
                     break
                 if number == 0:
-                    self._clear(State.from_snapshot(record["s"]))
+                    self._clear(State.from_snapshot(record["s"], record["h"]))
                 else:
                     self._remember(record["r"], dumps(record["r"]))
                     if record.get("e") is not None:
@@ -144,8 +140,9 @@ class Store:
         """Install a whole new state atomically (reset and import)."""
         lines = [dumps(reply) for reply in replies]
         temporary = self.path + ".new"
+        base = '{"s":%s,"h":%s}\n' % (state.snapshot_text(), state.history.text())
         with open(temporary, "wb") as out:
-            out.write(('{"s":%s}\n' % state.snapshot_text()).encode("ascii"))
+            out.write(base.encode("ascii"))
             for line in lines:
                 out.write(('{"r":%s}\n' % line).encode("ascii"))
             out.flush()
@@ -179,40 +176,53 @@ class Store:
     def capture(self):
         """Copy, under the service lock, what an export of this moment needs."""
         self.builds += 1
-        stream = b"".join(self._packed)
-        self._packed = [stream]
-        replies = stream + self._packer.copy().flush()
-        return self.builds, self.version, self.state.snapshot_text(), replies
+        return (
+            self.builds,
+            self.version,
+            self.state.snapshot_text(),
+            self._reply_stream.blob(),
+            self.state.history.blob(),
+        )
 
     def build(self, captured):
-        built, version, state_text, replies = captured
-        state_data = _text(zlib.compress(state_text.encode("ascii"), 1))
-        replies_data = _text(replies)
+        built, version, state_text, replies, history = captured
+        parts = [
+            _text(zlib.compress(state_text.encode("ascii"), 1)),
+            _text(replies),
+            _text(history),
+        ]
         document = (
-            '{"format":"%s","mac":"%s","state":"%s","replies":"%s"}'
-            % (FORMAT, _mac(FORMAT, state_data, replies_data), state_data, replies_data)
+            '{"format":"%s","mac":"%s","state":"%s","replies":"%s","history":"%s"}'
+            % (FORMAT, _mac(FORMAT, *parts), *parts)
         ).encode("ascii")
         self._export = (built, version, document)
         return document
 
     def import_document(self, document):
-        names = ("format", "mac", "state", "replies")
-        v.fields(document, names)
-        values = [document[name] for name in names]
-        if not all(isinstance(x, str) and x.isascii() for x in values):
-            raise v.invalid("not an export of this service")
-        kind, mac, state_data, replies_data = values
-        if kind == FORMAT:
-            signed = (FORMAT, state_data, replies_data)
-        elif kind == STAGE_1_FORMAT:
+        refused = v.invalid("not an export of this service")
+        v.fields(document, ("format", "mac", "state", "replies"), ("history",))
+        if not all(isinstance(x, str) and x.isascii() for x in document.values()):
+            raise refused
+        kind = document["format"]
+        state_data, replies_data = document["state"], document["replies"]
+        if kind == FORMAT and "history" in document:
+            signed = (FORMAT, state_data, replies_data, document["history"])
+        elif kind == STAGE_2_FORMAT and "history" not in document:
+            signed = (STAGE_2_FORMAT, state_data, replies_data)
+        elif kind == STAGE_1_FORMAT and "history" not in document:
             signed = (state_data, replies_data)
         else:
-            raise v.invalid("not an export of this service")
-        if not hmac.compare_digest(mac, _mac(*signed)):
-            raise v.invalid("not an export of this service")
+            raise refused
+        if not hmac.compare_digest(document["mac"], _mac(*signed)):
+            raise refused
         # Signed by this service, so its contents can be trusted.
         data = json.loads(_unpack(state_data))
-        if kind == STAGE_1_FORMAT:
-            data = upgrade_stage1(data)
+        history = []
+        if kind == FORMAT:
+            history = json.loads(b"[" + _unpack(document["history"]) + b"]")
+        else:
+            if kind == STAGE_1_FORMAT:
+                data = upgrade_stage1(data)
+            data = upgrade_stage2(data)
         replies = json.loads(b"[" + _unpack(replies_data) + b"]")
-        self.replace(State.from_snapshot(data), replies)
+        self.replace(State.from_snapshot(data, history), replies)
