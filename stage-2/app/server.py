@@ -3,6 +3,8 @@
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from app import dashboard
+
 MAX_BODY = 512 * 1024 * 1024
 _FAILURE = b'{"error":{"code":"internal","message":"internal error"}}'
 
@@ -55,6 +57,10 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         try:
+            page = dashboard.serve(self.path) if self.command == "GET" else None
+            if page is not None:
+                self._answer(200, *page)
+                return
             status, payload = self.server.service.handle(
                 self.command,
                 self.path,
@@ -67,10 +73,10 @@ class Handler(BaseHTTPRequestHandler):
             status, payload = 500, _FAILURE
         self._answer(status, payload)
 
-    def _answer(self, status, payload):
+    def _answer(self, status, payload, content_type="application/json"):
         head = [f"HTTP/1.1 {status} {self.responses.get(status, ('',))[0]}"]
         if status != 204:
-            head.append("Content-Type: application/json")
+            head.append(f"Content-Type: {content_type}")
             head.append(f"Content-Length: {len(payload)}")
         if self.close_connection:
             head.append("Connection: close")

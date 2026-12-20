@@ -4,8 +4,6 @@ import re
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-_PART = r"(0|[1-9][0-9]{0,8})"
-VERSION = re.compile(rf"{_PART}\.{_PART}\.{_PART}")
 
 
 class ApiError(Exception):
@@ -63,17 +61,6 @@ def array(value):
     if not isinstance(value, list):
         raise invalid("array expected")
     return value
-
-
-def parse_version(value):
-    match = VERSION.fullmatch(value) if isinstance(value, str) else None
-    if match is None:
-        raise invalid("malformed version")
-    return (int(match[1]), int(match[2]), int(match[3]))
-
-
-def format_version(version):
-    return "%d.%d.%d" % version
 
 
 def windows(value):

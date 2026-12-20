@@ -9,12 +9,14 @@ import json
 import re
 import threading
 import time
+from bisect import bisect_right
 from urllib.parse import parse_qs, unquote
 
 from app import validate as v
 from app.planner import plan_upgrades
 from app.state import State
 from app.store import dumps
+from app.versions import ECOSYSTEMS, ecosystem_of, parse
 
 _LIMIT = re.compile(r"[0-9]{1,9}")
 EXPORT_INTERVAL = 0.1  # seconds between export builds, at least
@@ -45,24 +47,35 @@ def _day(body):
     return v.integer(body["day"], 0)
 
 
+def _package_version(item):
+    """Check the name, ecosystem and version of one package entry."""
+    v.matching(item["package"], v.NAME)
+    parse(ecosystem_of(item), item["version"])
+
+
 def _release_body(body):
-    v.fields(body, ("package", "version", "day"))
-    v.matching(body["package"], v.NAME)
-    v.parse_version(body["version"])
+    """Releases and yanks take the same body."""
+    v.fields(body, ("package", "version", "day"), ("ecosystem",))
+    _package_version(body)
     _day(body)
 
 
 def _advisory_body(body):
-    v.fields(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    v.fields(
+        body,
+        ("advisory_id", "package", "ranges", "severity", "likelihood", "day"),
+        ("ecosystem",),
+    )
     v.matching(body["advisory_id"], v.ID)
     v.matching(body["package"], v.NAME)
+    ecosystem = ecosystem_of(body)
     ranges = v.array(body["ranges"])
     if not 1 <= len(ranges) <= 10:
         raise v.invalid("1 to 10 ranges")
     for item in ranges:
         v.fields(item, ("introduced", "fixed"))
         introduced, fixed = (
-            None if item[name] is None else v.parse_version(item[name])
+            None if item[name] is None else parse(ecosystem, item[name])
             for name in ("introduced", "fixed")
         )
         if introduced is not None and fixed is not None and introduced >= fixed:
@@ -82,12 +95,12 @@ def _scan_body(body):
     _day(body)
     seen = set()
     for item in v.array(body["packages"]):
-        v.fields(item, ("package", "version"))
-        name = v.matching(item["package"], v.NAME)
-        v.parse_version(item["version"])
-        if name in seen:
+        v.fields(item, ("package", "version"), ("ecosystem",))
+        _package_version(item)
+        package = (ecosystem_of(item), item["package"])
+        if package in seen:
             raise v.invalid("package listed twice")
-        seen.add(name)
+        seen.add(package)
 
 
 def _change_body(body):
@@ -99,6 +112,13 @@ def _change_body(body):
         v.integer(body["criticality"], 1, 5)
     if "windows" in body:
         v.windows(body["windows"])
+
+
+def _freeze_body(body):
+    v.fields(body, ("deployment_id", "from", "until", "day"))
+    v.matching(body["deployment_id"], v.ID)
+    day = _day(body)
+    v.integer(body["until"], v.integer(body["from"], day))
 
 
 def _token_body(body):
@@ -121,21 +141,49 @@ def _plan_body(body):
 
 
 # -- operations: state checks, then the event ---------------------------
-# Each returns (status, event, render); render runs after the event applies.
+# Each takes (state, subject, body), the subject being the id in the path or,
+# where the path has none, the caller. It returns (status, event, render);
+# render runs after the event applies.
 
 def _conflict(code):
     return v.ApiError(409, code, code.replace("_", " "))
 
 
-def _release(state, path_id, body):
-    version = v.parse_version(body["version"])
-    if version in state.releases.get(body["package"], ()):
+def _release(state, subject, body):
+    ecosystem = ecosystem_of(body)
+    package = (ecosystem, body["package"])
+    if parse(ecosystem, body["version"]) in state.releases.get(package, ()):
         raise _conflict("already_released")
     event = {"type": "release", **body}
-    return 201, event, lambda: {"release": {k: body[k] for k in ("package", "version", "day")}}
+    view = {
+        "ecosystem": ecosystem,
+        "package": body["package"],
+        "version": body["version"],
+        "day": body["day"],
+    }
+    return 201, event, lambda: {"release": view}
 
 
-def _advisory(state, path_id, body):
+def _yank(state, subject, body):
+    ecosystem = ecosystem_of(body)
+    package = (ecosystem, body["package"])
+    release = state.releases.get(package, {}).get(parse(ecosystem, body["version"]))
+    if release is None:
+        raise _conflict("unknown_release")
+    text, _, yanked = release
+    if yanked:
+        raise _conflict("already_yanked")
+    event = {"type": "yank", **body}
+    view = {
+        "ecosystem": ecosystem,
+        "package": body["package"],
+        "version": text,
+        "day": body["day"],
+    }
+    return 200, event, lambda: {"yank": view}
+
+
+def _advisory(state, subject, body):
     advisory_id = body["advisory_id"]
     if advisory_id in state.advisories:
         raise _conflict("already_exists")
@@ -152,7 +200,9 @@ def _exploited(state, advisory_id, body):
 
 def _scan(state, deployment_id, body):
     for item in body["packages"]:
-        if v.parse_version(item["version"]) not in state.releases.get(item["package"], ()):
+        ecosystem = ecosystem_of(item)
+        package = (ecosystem, item["package"])
+        if parse(ecosystem, item["version"]) not in state.releases.get(package, ()):
             raise _conflict("unknown_release")
     event = {"type": "scan", "deployment_id": deployment_id, **body}
     return 200, event, lambda: {"deployment": state.deployment_view(deployment_id)}
@@ -163,7 +213,23 @@ def _change(state, deployment_id, body):
     return 200, event, lambda: {"deployment": state.deployment_view(deployment_id)}
 
 
-def _token(state, path_id, body):
+def _owns(state, caller, deployment_id):
+    """Whether the caller may see this deployment at all."""
+    deployment = state.deployments.get(deployment_id)
+    return deployment is not None and (
+        caller == "ops" or caller == "team:" + deployment["team_id"]
+    )
+
+
+def _freeze(state, caller, body):
+    if not _owns(state, caller, body["deployment_id"]):
+        raise v.not_found()
+    event = {"type": "freeze", **body}
+    view = {name: body[name] for name in ("deployment_id", "from", "until", "day")}
+    return 201, event, lambda: {"freeze": view}
+
+
+def _token(state, subject, body):
     if "role" in body:
         name, caller = "role", body["role"]
     else:
@@ -176,17 +242,18 @@ def _token(state, path_id, body):
     return 200, event, lambda: {"token": {name: body[name], "day": body["day"]}}
 
 
-def _plan(state, path_id, body):
+def _plan(state, subject, body):
     day, slots = body["day"], body["slots"]
     if day in state.plans:
         raise _conflict("already_planned")
     upgrades = [
         {
             "deployment_id": deployment_id,
-            "package": package,
-            "version": v.format_version(tuple(version)),
+            "ecosystem": package[0],
+            "package": package[1],
+            "version": state.release_text(package, key),
         }
-        for deployment_id, package, version in plan_upgrades(day, slots, *state.planner_inputs())
+        for deployment_id, package, key in plan_upgrades(day, slots, *state.planner_inputs())
     ]
     event = {"type": "plan", "day": day, "slots": slots, "upgrades": upgrades}
     return 201, event, lambda: {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
@@ -202,6 +269,7 @@ class Service:
         self.routes = [
             ("POST", ("tokens",), ("ops",), None, (_token_body, _token)),
             ("POST", ("releases",), ("feed",), None, (_release_body, _release)),
+            ("POST", ("yanks",), ("feed",), None, (_release_body, _yank)),
             ("POST", ("advisories",), ("feed",), None, (_advisory_body, _advisory)),
             ("GET", ("advisories", None), ("ops",), "advisory", self._get_advisory),
             ("POST", ("advisories", None, "exploited"), ("feed",), "advisory",
@@ -212,6 +280,7 @@ class Service:
              (_scan_body, _scan)),
             ("POST", ("deployments", None, "changes"), ("ops",), "deployment",
              (_change_body, _change)),
+            ("POST", ("freezes",), ("team", "ops"), None, (_freeze_body, _freeze)),
             ("GET", ("exposures",), ("team", "ops"), None, self._get_exposures),
             ("POST", ("plans",), ("ops",), None, (_plan_body, _plan)),
             ("GET", ("summary",), ("ops",), None, self._get_summary),
@@ -326,7 +395,7 @@ class Service:
                 raise missing
             if body["day"] < state.day:
                 raise _conflict("stale_time")
-            status, event, render = operate(state, path_id, body)
+            status, event, render = operate(state, path_id if id_kind else caller, body)
         except v.ApiError as error:
             status, result = error.status, error.body()
         else:
@@ -345,14 +414,8 @@ class Service:
             raise v.not_found()
         return {"advisory": state.advisory_view(advisory_id)}
 
-    def _visible(self, caller, deployment_id):
-        deployment = self.store.state.deployments.get(deployment_id)
-        return deployment is not None and (
-            caller == "ops" or caller == "team:" + deployment["team_id"]
-        )
-
     def _get_deployment(self, caller, deployment_id, query):
-        if not self._visible(caller, deployment_id):
+        if not _owns(self.store.state, caller, deployment_id):
             raise v.not_found()
         return {"deployment": self.store.state.deployment_view(deployment_id)}
 
@@ -363,8 +426,11 @@ class Service:
         state = self.store.state
         params = {k: values[0] for k, values in parse_qs(query, keep_blank_values=True).items()}
         wanted = params.get("deployment_id")
-        if wanted is not None and not self._visible(caller, wanted):
+        if wanted is not None and not _owns(state, caller, wanted):
             raise v.not_found()
+        ecosystem = params.get("ecosystem")
+        if ecosystem is not None and ecosystem not in ECOSYSTEMS:
+            raise v.invalid("unknown ecosystem")
         limit = params.get("limit", "100")
         if not _LIMIT.fullmatch(limit) or not 1 <= int(limit) <= 500:
             raise v.invalid("limit is 1 to 500")
@@ -379,12 +445,14 @@ class Service:
         for deployment_id in state.order if wanted is None else (wanted,):
             if after is not None and deployment_id < after[0]:
                 continue
-            if not self._visible(caller, deployment_id):
+            if not _owns(state, caller, deployment_id):
                 continue
-            for advisory_id in sorted(state.exposures.get(deployment_id, ())):
-                if after is not None and (deployment_id, advisory_id) <= after:
-                    continue
+            ids = state.open_ids(deployment_id, ecosystem)
+            start = 0
+            if after is not None and deployment_id == after[0]:
+                start = bisect_right(ids, after[1])
+            for index in range(start, len(ids)):
                 if len(page) == limit:
                     return {"exposures": page, "has_more": True}
-                page.append(state.exposure_view(deployment_id, advisory_id))
+                page.append(state.exposure_view(deployment_id, ids[index]))
         return {"exposures": page, "has_more": False}

@@ -12,6 +12,8 @@ signed, so that only a document this service produced is imported. It is built
 in two steps so that requests making changes barely wait for it: capture()
 copies what is needed under the service lock, build() works on the copy. The
 replies are compressed once, as they are remembered, not at each export.
+
+An export of the stage-1 service is also accepted.
 """
 
 import base64
@@ -21,10 +23,11 @@ import json
 import os
 import zlib
 
-from app.state import State
+from app.state import State, upgrade_stage1
 from app import validate as v
 
-FORMAT = "exposure-state-3"
+FORMAT = "exposure-state-4"
+STAGE_1_FORMAT = "exposure-state-3"
 # Fixed so that any instance of this service accepts another's export.
 _EXPORT_KEY = b"exposure-state-transfer-v1"
 _sync = getattr(os, "fdatasync", os.fsync)
@@ -34,10 +37,12 @@ def dumps(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False)
 
 
-def _mac(state_data, replies_data):
-    mac = hmac.new(_EXPORT_KEY, state_data.encode("ascii"), hashlib.sha256)
-    mac.update(b".")
-    mac.update(replies_data.encode("ascii"))
+def _mac(*parts):
+    """Signature of the dot-joined parts, none of which contains a dot."""
+    mac = hmac.new(_EXPORT_KEY, parts[0].encode("ascii"), hashlib.sha256)
+    for part in parts[1:]:
+        mac.update(b".")
+        mac.update(part.encode("ascii"))
     return mac.hexdigest()
 
 
@@ -185,21 +190,29 @@ class Store:
         replies_data = _text(replies)
         document = (
             '{"format":"%s","mac":"%s","state":"%s","replies":"%s"}'
-            % (FORMAT, _mac(state_data, replies_data), state_data, replies_data)
+            % (FORMAT, _mac(FORMAT, state_data, replies_data), state_data, replies_data)
         ).encode("ascii")
         self._export = (built, version, document)
         return document
 
     def import_document(self, document):
-        v.fields(document, ("format", "mac", "state", "replies"))
-        mac, state_data, replies_data = (document[k] for k in ("mac", "state", "replies"))
-        if not (
-            document["format"] == FORMAT
-            and all(isinstance(x, str) and x.isascii() for x in (mac, state_data, replies_data))
-            and hmac.compare_digest(mac, _mac(state_data, replies_data))
-        ):
+        names = ("format", "mac", "state", "replies")
+        v.fields(document, names)
+        values = [document[name] for name in names]
+        if not all(isinstance(x, str) and x.isascii() for x in values):
+            raise v.invalid("not an export of this service")
+        kind, mac, state_data, replies_data = values
+        if kind == FORMAT:
+            signed = (FORMAT, state_data, replies_data)
+        elif kind == STAGE_1_FORMAT:
+            signed = (state_data, replies_data)
+        else:
+            raise v.invalid("not an export of this service")
+        if not hmac.compare_digest(mac, _mac(*signed)):
             raise v.invalid("not an export of this service")
         # Signed by this service, so its contents can be trusted.
-        state = State.from_snapshot(json.loads(_unpack(state_data)))
+        data = json.loads(_unpack(state_data))
+        if kind == STAGE_1_FORMAT:
+            data = upgrade_stage1(data)
         replies = json.loads(b"[" + _unpack(replies_data) + b"]")
-        self.replace(state, replies)
+        self.replace(State.from_snapshot(data), replies)
