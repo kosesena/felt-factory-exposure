@@ -309,9 +309,9 @@ async function readFleet(event) {
       cache:"no-store", mode:"same-origin", redirect:"error"
     });
     if (!response.ok) throw new Error(String(response.status));
-    // API fields are non-negative integers. Preserve even very large days.
+    // Preserve long day values as decimal text before JSON.parse can round them.
     const json = await response.text();
-    return JSON.parse(json.replace(/("(?:day|fix_by|opened_day)"\s*:\s*)(\d{16,})/g, '$1"$2"'));
+    return JSON.parse(json.replace(/("(?:day|fix_by|opened_day|accepted_until)"\s*:\s*)(\d{16,})/g, '$1"$2"'));
   }
   try {
     if (!auth || /[\r\n]/.test(auth)) throw new Error("401");
