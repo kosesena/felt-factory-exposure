@@ -1,0 +1,390 @@
+"""Routing and the operations of the API.
+
+Every request is checked in the order of section 4: token, permission, ids in
+the path, body, repeated key, stale_time, then the state it needs.
+"""
+
+import hashlib
+import json
+import re
+import threading
+import time
+from urllib.parse import parse_qs, unquote
+
+from app import validate as v
+from app.planner import plan_upgrades
+from app.state import State
+from app.store import dumps
+
+_LIMIT = re.compile(r"[0-9]{1,9}")
+EXPORT_INTERVAL = 0.1  # seconds between export builds, at least
+
+
+def _reject_constant(name):
+    raise ValueError(name)
+
+
+def parse_json(raw):
+    try:
+        return json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        raise v.invalid("malformed JSON body") from None
+
+
+def _header_text(value):
+    """Header bytes arrive as latin-1; tokens are JSON (Unicode) strings."""
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return value
+
+
+# -- bodies: syntax only, no state --------------------------------------
+
+def _day(body):
+    return v.integer(body["day"], 0)
+
+
+def _release_body(body):
+    v.fields(body, ("package", "version", "day"))
+    v.matching(body["package"], v.NAME)
+    v.parse_version(body["version"])
+    _day(body)
+
+
+def _advisory_body(body):
+    v.fields(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    v.matching(body["advisory_id"], v.ID)
+    v.matching(body["package"], v.NAME)
+    ranges = v.array(body["ranges"])
+    if not 1 <= len(ranges) <= 10:
+        raise v.invalid("1 to 10 ranges")
+    for item in ranges:
+        v.fields(item, ("introduced", "fixed"))
+        introduced, fixed = (
+            None if item[name] is None else v.parse_version(item[name])
+            for name in ("introduced", "fixed")
+        )
+        if introduced is not None and fixed is not None and introduced >= fixed:
+            raise v.invalid("introduced must be older than fixed")
+    v.integer(body["severity"], 0, 100)
+    v.integer(body["likelihood"], 0, 1000)
+    _day(body)
+
+
+def _exploited_body(body):
+    v.fields(body, ("day",))
+    _day(body)
+
+
+def _scan_body(body):
+    v.fields(body, ("day", "packages"))
+    _day(body)
+    seen = set()
+    for item in v.array(body["packages"]):
+        v.fields(item, ("package", "version"))
+        name = v.matching(item["package"], v.NAME)
+        v.parse_version(item["version"])
+        if name in seen:
+            raise v.invalid("package listed twice")
+        seen.add(name)
+
+
+def _change_body(body):
+    v.fields(body, ("day",), ("criticality", "windows"))
+    _day(body)
+    if "criticality" not in body and "windows" not in body:
+        raise v.invalid("nothing to change")
+    if "criticality" in body:
+        v.integer(body["criticality"], 1, 5)
+    if "windows" in body:
+        v.windows(body["windows"])
+
+
+def _token_body(body):
+    v.fields(body, ("token", "day"), ("role", "team_id"))
+    if ("role" in body) == ("team_id" in body):
+        raise v.invalid("exactly one of role and team_id")
+    if "role" in body:
+        if body["role"] not in ("feed", "scanner"):
+            raise v.invalid("role is feed or scanner")
+    else:
+        v.matching(body["team_id"], v.ID)
+    v.text(body["token"])
+    _day(body)
+
+
+def _plan_body(body):
+    v.fields(body, ("day", "slots"))
+    _day(body)
+    v.integer(body["slots"], 0, 1000)
+
+
+# -- operations: state checks, then the event ---------------------------
+# Each returns (status, event, render); render runs after the event applies.
+
+def _conflict(code):
+    return v.ApiError(409, code, code.replace("_", " "))
+
+
+def _release(state, path_id, body):
+    version = v.parse_version(body["version"])
+    if version in state.releases.get(body["package"], ()):
+        raise _conflict("already_released")
+    event = {"type": "release", **body}
+    return 201, event, lambda: {"release": {k: body[k] for k in ("package", "version", "day")}}
+
+
+def _advisory(state, path_id, body):
+    advisory_id = body["advisory_id"]
+    if advisory_id in state.advisories:
+        raise _conflict("already_exists")
+    event = {"type": "advisory", **body}
+    return 201, event, lambda: {"advisory": state.advisory_view(advisory_id)}
+
+
+def _exploited(state, advisory_id, body):
+    if state.advisories[advisory_id]["exploited_day"] is not None:
+        raise _conflict("already_exploited")
+    event = {"type": "exploited", "advisory_id": advisory_id, "day": body["day"]}
+    return 200, event, lambda: {"advisory": state.advisory_view(advisory_id)}
+
+
+def _scan(state, deployment_id, body):
+    for item in body["packages"]:
+        if v.parse_version(item["version"]) not in state.releases.get(item["package"], ()):
+            raise _conflict("unknown_release")
+    event = {"type": "scan", "deployment_id": deployment_id, **body}
+    return 200, event, lambda: {"deployment": state.deployment_view(deployment_id)}
+
+
+def _change(state, deployment_id, body):
+    event = {"type": "change", "deployment_id": deployment_id, **body}
+    return 200, event, lambda: {"deployment": state.deployment_view(deployment_id)}
+
+
+def _token(state, path_id, body):
+    if "role" in body:
+        name, caller = "role", body["role"]
+    else:
+        name, caller = "team_id", "team:" + body["team_id"]
+        if caller not in state.current:
+            raise v.not_found()
+    if body["token"] in state.held:
+        raise _conflict("token_taken")
+    event = {"type": "token", "caller": caller, "token": body["token"], "day": body["day"]}
+    return 200, event, lambda: {"token": {name: body[name], "day": body["day"]}}
+
+
+def _plan(state, path_id, body):
+    day, slots = body["day"], body["slots"]
+    if day in state.plans:
+        raise _conflict("already_planned")
+    upgrades = [
+        {
+            "deployment_id": deployment_id,
+            "package": package,
+            "version": v.format_version(tuple(version)),
+        }
+        for deployment_id, package, version in plan_upgrades(day, slots, *state.planner_inputs())
+    ]
+    event = {"type": "plan", "day": day, "slots": slots, "upgrades": upgrades}
+    return 201, event, lambda: {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
+
+
+class Service:
+    def __init__(self, store):
+        self.store = store
+        self.lock = threading.Lock()
+        self.export_lock = threading.Lock()  # one build at a time; taken first
+        self.next_build = 0.0
+        # (method, path pattern, roles, kind of id in the path, handler)
+        self.routes = [
+            ("POST", ("tokens",), ("ops",), None, (_token_body, _token)),
+            ("POST", ("releases",), ("feed",), None, (_release_body, _release)),
+            ("POST", ("advisories",), ("feed",), None, (_advisory_body, _advisory)),
+            ("GET", ("advisories", None), ("ops",), "advisory", self._get_advisory),
+            ("POST", ("advisories", None, "exploited"), ("feed",), "advisory",
+             (_exploited_body, _exploited)),
+            ("GET", ("deployments", None), ("team", "ops"), "deployment",
+             self._get_deployment),
+            ("POST", ("deployments", None, "scans"), ("scanner",), "deployment",
+             (_scan_body, _scan)),
+            ("POST", ("deployments", None, "changes"), ("ops",), "deployment",
+             (_change_body, _change)),
+            ("GET", ("exposures",), ("team", "ops"), None, self._get_exposures),
+            ("POST", ("plans",), ("ops",), None, (_plan_body, _plan)),
+            ("GET", ("summary",), ("ops",), None, self._get_summary),
+        ]
+
+    def handle(self, method, target, authorization, key, raw):
+        """Return (status, response bytes)."""
+        try:
+            return self._handle(method, target, authorization, key, raw)
+        except v.ApiError as error:
+            return error.status, dumps(error.body()).encode("ascii")
+
+    def _handle(self, method, target, authorization, key, raw):
+        path, _, query = target.partition("?")
+        parts = tuple(unquote(part) for part in path.split("/")[1:])
+
+        if method == "GET" and parts == ("health",):
+            return 200, b'{"status":"ok"}'
+        if method == "POST" and parts == ("_test", "reset"):
+            state = State.from_reset(parse_json(raw))
+            with self.lock:
+                self.store.replace(state, [])
+            return 204, b""
+        if method == "GET" and parts == ("_test", "export"):
+            return 200, self._export()
+        if method == "POST" and parts == ("_test", "import"):
+            document = parse_json(raw)
+            with self.lock:
+                self.store.import_document(document)
+            return 204, b""
+
+        for route_method, pattern, roles, id_kind, handler in self.routes:
+            if (
+                route_method == method
+                and len(pattern) == len(parts)
+                and all(want is None or want == got for want, got in zip(pattern, parts))
+            ):
+                break
+        else:
+            raise v.not_found()
+
+        with self.lock:
+            caller = self._authenticate(authorization)
+            if caller.partition(":")[0] not in roles:
+                raise v.ApiError(403, "forbidden", "not allowed")
+            path_id = parts[1] if id_kind else None
+            if method == "GET":
+                return 200, dumps(handler(caller, path_id, query)).encode("ascii")
+            return self._post(caller, parts, id_kind, path_id, handler, key, raw)
+
+    def _export(self):
+        arrived = self.store.builds  # before any waiting
+        document = self.store.shared_export(arrived)
+        if document is None:
+            with self.export_lock:
+                document = self.store.shared_export(arrived)
+                if document is None:
+                    # Spacing the builds leaves time for other requests while
+                    # many clients export a state that keeps changing.
+                    time.sleep(max(0.0, self.next_build - time.monotonic()))
+                    self.next_build = time.monotonic() + EXPORT_INTERVAL
+                    with self.lock:
+                        captured = self.store.capture()
+                    document = self.store.build(captured)
+        return document
+
+    def _authenticate(self, authorization):
+        scheme, _, token = (authorization or "").partition(" ")
+        if scheme.lower() == "bearer":
+            caller = self.store.state.tokens.get(_header_text(token.strip()))
+            if caller is not None:
+                return caller
+        raise v.ApiError(401, "unauthenticated", "missing or unknown token")
+
+    def _post(self, caller, parts, id_kind, path_id, handler, key, raw):
+        state = self.store.state
+        check_body, operate = handler
+        route = "/".join(parts)
+
+        missing = None
+        if id_kind == "deployment" and path_id not in state.deployments:
+            raise v.not_found()
+        if id_kind == "advisory" and path_id not in state.advisories:
+            missing = v.not_found()
+
+        try:
+            if key is None or not 1 <= len(key) <= 200:
+                raise v.invalid("Idempotency-Key of 1 to 200 characters required")
+            body = parse_json(raw)
+            check_body(body)
+        except v.ApiError:
+            if missing:
+                raise missing from None
+            raise
+
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()
+        earlier = self.store.replies.get((caller, key))
+        if earlier is not None:
+            if missing:
+                raise missing
+            earlier_route, earlier_digest, status, response = earlier
+            if (earlier_route, earlier_digest) != (route, digest):
+                raise _conflict("idempotency_key_reuse")
+            return status, response.encode("ascii")
+
+        event = None
+        try:
+            # An advisory can appear later, so this 404 is kept like any
+            # other refusal and a retry gets it again.
+            if missing:
+                raise missing
+            if body["day"] < state.day:
+                raise _conflict("stale_time")
+            status, event, render = operate(state, path_id, body)
+        except v.ApiError as error:
+            status, result = error.status, error.body()
+        else:
+            state.apply(event)
+            result = render()
+
+        response = dumps(result)
+        self.store.append([caller, key, route, digest, status, response], event)
+        return status, response.encode("ascii")
+
+    # -- reads ------------------------------------------------------------
+
+    def _get_advisory(self, caller, advisory_id, query):
+        state = self.store.state
+        if advisory_id not in state.advisories:
+            raise v.not_found()
+        return {"advisory": state.advisory_view(advisory_id)}
+
+    def _visible(self, caller, deployment_id):
+        deployment = self.store.state.deployments.get(deployment_id)
+        return deployment is not None and (
+            caller == "ops" or caller == "team:" + deployment["team_id"]
+        )
+
+    def _get_deployment(self, caller, deployment_id, query):
+        if not self._visible(caller, deployment_id):
+            raise v.not_found()
+        return {"deployment": self.store.state.deployment_view(deployment_id)}
+
+    def _get_summary(self, caller, path_id, query):
+        return self.store.state.summary()
+
+    def _get_exposures(self, caller, path_id, query):
+        state = self.store.state
+        params = {k: values[0] for k, values in parse_qs(query, keep_blank_values=True).items()}
+        wanted = params.get("deployment_id")
+        if wanted is not None and not self._visible(caller, wanted):
+            raise v.not_found()
+        limit = params.get("limit", "100")
+        if not _LIMIT.fullmatch(limit) or not 1 <= int(limit) <= 500:
+            raise v.invalid("limit is 1 to 500")
+        limit = int(limit)
+        after = params.get("after")
+        if after is not None:
+            after = tuple(after.split("/"))
+            if len(after) != 2 or not all(v.ID.fullmatch(part) for part in after):
+                raise v.invalid("after is <deployment_id>/<advisory_id>")
+
+        page = []
+        for deployment_id in state.order if wanted is None else (wanted,):
+            if after is not None and deployment_id < after[0]:
+                continue
+            if not self._visible(caller, deployment_id):
+                continue
+            for advisory_id in sorted(state.exposures.get(deployment_id, ())):
+                if after is not None and (deployment_id, advisory_id) <= after:
+                    continue
+                if len(page) == limit:
+                    return {"exposures": page, "has_more": True}
+                page.append(state.exposure_view(deployment_id, advisory_id))
+        return {"exposures": page, "has_more": False}
