@@ -55,6 +55,16 @@ class Graph:
                 if denied:
                     links[p] = links.get(p, all_owners) & ~denied
 
+        # For each directed edge, index just the versions which constrain
+        # the neighbour. Any other version supports its entire domain.
+        self.edges = {}
+        for p, links in self.links.items():
+            edges = defaultdict(int)
+            for i, neighbours in enumerate(links):
+                for q in neighbours:
+                    edges[q] |= 1 << i
+            self.edges[p] = dict(edges)
+
         for p, history in releases.items():
             # Keep the newest interchangeable target. These releases have
             # identical incoming/outgoing restrictions, presence requirements
@@ -88,79 +98,191 @@ class Graph:
         return current, domains
 
 
-def find_set(graph, current, domains, root, targets, remaining, paid, order):
-    """Find a legal extension, leaving the input plan and domains untouched.
+def _consistent(graph, current, options):
+    """Propagate binary support until stable (arc consistency).
 
-    A committed package disappears from the domains. Its restrictions on
-    every possible future upgrade have already been intersected into them.
-    Unassigned packages may stay installed unless their current bit is gone.
+    A neighbour may retain only values supported by at least one value
+    of the source. The pair of installed versions is always supported:
+    existing broken requirements matter only at an upgraded endpoint.
     """
+    queue = list(options)
+    queued = set(queue)
+    while queue:
+        p = queue.pop()
+        queued.remove(p)
+        values = options[p]
+        for q, restricted in graph.edges[p].items():
+            if q not in options or values & ~restricted:
+                continue
+            domain = options[q]
+            supported = domain & current[q] if values & current[p] else 0
+            for i in indices(values):
+                supported |= graph.links[p][i][q] & domain
+                if supported == domain:
+                    break
+            if not supported:
+                return False
+            if supported != domain:
+                options[q] = supported
+                if q not in queued:
+                    queued.add(q)
+                    queue.append(q)
+    return True
+
+
+def _components(graph, options, forced):
+    """After propagation, singletons cannot couple two unresolved choices."""
+    unseen = {p for p, bits in options.items() if bits.bit_count() > 1}
+    groups = []
+    for seed in sorted(forced):
+        if seed not in unseen:
+            continue
+        unseen.remove(seed)
+        group = {seed}
+        stack = [seed]
+        while stack:
+            p = stack.pop()
+            for q, restricted in graph.edges[p].items():
+                if q in unseen and options[p] & restricted:
+                    unseen.remove(q)
+                    group.add(q)
+                    stack.append(q)
+        groups.append({p: options[p] for p in sorted(group)})
+    return groups
+
+
+def _restrict(graph, options, p, i):
+    """Commit one choice. Reverse requirements are already in the links."""
+    del options[p]
+    for q, allowed in graph.links[p][i].items():
+        if q in options:
+            options[q] &= allowed
+            if not options[q]:
+                return False
+    return True
+
+
+def find_set(graph, current, domains, root, targets, remaining, paid, order):
+    """Find a compatible extension without mutating the accepted plan."""
     targets &= domains.get(root, 0)
     if not remaining:
         targets &= paid.get(root, 0)
     if not targets:
         return None
+
+    def cost(p, i):
+        return 0 if paid.get(p, 0) & (1 << i) else 1
+
+    def minimum(options):
+        return sum(not (bits & (current[p] | paid.get(p, 0)))
+                   for p, bits in options.items())
+
+    def spend(solution):
+        return sum(cost(p, i) for p, i in solution.items())
+
+    def independent(groups, budget):
+        # Different groups can share no package and hence no slot on this
+        # deployment. Reserve the lower bounds of all later groups. Minimize
+        # each earlier group's consumption before committing its result.
+        lower = [minimum(group) for group in groups]
+        reserved = sum(lower)
+        combined = {}
+        for group, bound in zip(groups, lower):
+            reserved -= bound
+            cap = budget - reserved
+            if cap < bound:
+                return None
+            solution = visit(group, cap, propagated=True)
+            if solution is None:
+                return None
+            used = spend(solution)
+            while used > bound:
+                smaller = visit(group, used - 1, propagated=True)
+                if smaller is None:
+                    break
+                solution = smaller
+                used = spend(smaller)
+            combined.update(solution)
+            budget -= used
+        return combined
+
+    def visit(options, budget, propagated=False):
+        if budget < 0 or minimum(options) > budget:
+            return None
+        if not propagated:
+            options = options.copy()
+            if not _consistent(graph, current, options):
+                return None
+        forced = {p for p, bits in options.items() if not bits & current[p]}
+        if not forced:
+            return {}
+        lower = minimum(options)
+        if lower > budget:
+            return None
+
+        # Cache failures across deployments only for identical domains,
+        # installed versions, marginal costs and remaining capacity.
+        key = (budget, tuple((p, current[p], bits, paid.get(p, 0) & bits)
+                             for p, bits in options.items()))
+        if key in graph.impossible:
+            return None
+
+        fixed = {p: options[p].bit_length() - 1 for p in forced
+                 if options[p].bit_count() == 1}
+        pending = forced.difference(fixed)
+        if not pending:
+            return fixed
+
+        groups = _components(graph, options, pending) if len(pending) > 1 else []
+        if len(groups) > 1:
+            result = independent(groups, budget - spend(fixed))
+            if result is not None:
+                result.update(fixed)
+                return result
+        else:
+            def choices(p):
+                values = options[p]
+                free = values & paid.get(p, 0)
+                return free if free and lower == budget else values
+
+            # Singletons already propagated their constraints. Choose the
+            # most restricted remaining package, preferring a busy junction.
+            p = min(pending, key=lambda q: (
+                choices(q).bit_count(), -len(graph.edges[q]), q
+            ))
+            for i in order(p, choices(p), paid.get(p, 0)):
+                narrowed = options.copy()
+                if not _restrict(graph, narrowed, p, i):
+                    continue
+                result = visit(narrowed, budget - cost(p, i))
+                if result is not None:
+                    result[p] = i
+                    return result
+        # This bounds memory only. No feasible branch is discarded.
+        if len(graph.impossible) < 8192:
+            graph.impossible.add(key)
+        return None
+
+    # Common case: the preferred target is legal on its own. If a
+    # companion must move, propagate all root alternatives together before
+    # branching so a common contradiction rejects them in one pass.
+    free = paid.get(root, 0)
+    first = next(iter(order(root, targets, free)))
+    rest = domains.copy()
+    if _restrict(graph, rest, root, first) and all(
+        rest[q] & current[q] for q in graph.links[root][first] if q in rest
+    ):
+        return {root: first}, rest
+
     start = domains.copy()
     start[root] = targets
-    # Reuse impossibility proofs across deployments in this request only.
-    # Order and criticality affect preferences, never feasibility.
-    signature = (remaining, tuple(
-        (p, current[p], options, paid.get(p, 0) & options)
-        for p, options in start.items()
-    ))
-    if signature in graph.impossible:
-        return None
-    failed = set()
-
-    def visit(options, forced, budget):
-        # Each newly forced package needs a distinct slot unless at least
-        # one already paid target is still in its domain.
-        required = sum(not (options[p] & paid.get(p, 0)) for p in forced)
-        if required > budget:
-            return None
-        key = (budget, tuple(options.items()))
-        if key in failed:
-            return None
-
-        def choices(p):
-            values = options[p]
-            free = values & paid.get(p, 0)
-            return free if free and required == budget else values
-
-        p = min(forced, key=lambda q: (choices(q).bit_count(), q))
-        free = paid.get(p, 0)
-        others = forced - {p}
-        for i in order(p, choices(p), free):
-            narrowed = options.copy()
-            del narrowed[p]
-            pending = others.copy()
-            # Each link already includes the reverse requirement. Missing
-            # dependencies were filtered before search. Missing owners and
-            # previously assigned neighbours need no further work here.
-            for q, allowed in graph.links[p][i].items():
-                if q not in narrowed:
-                    continue
-                keep = narrowed[q] & allowed
-                if not keep:
-                    break
-                narrowed[q] = keep
-                if not keep & current[q]:
-                    pending.add(q)
-            else:
-                if not pending:
-                    return {p: i}, narrowed
-                cost = 0 if free & (1 << i) else 1
-                result = visit(narrowed, pending, budget - cost)
-                if result is not None:
-                    assignments, rest = result
-                    assignments[p] = i
-                    return assignments, rest
-        # Bound retained proofs, never the search itself.
-        if len(failed) < 8192:
-            failed.add(key)
-        return None
-
-    result = visit(start, {root}, remaining)
+    result = visit(start, remaining)
     if result is None:
-        graph.impossible.add(signature)
-    return result
+        return None
+    # Commit only the constraints due to actual upgrades. In particular,
+    # preserve other valid options for future additions to this deployment.
+    rest = domains.copy()
+    for p, i in result.items():
+        if not _restrict(graph, rest, p, i):
+            raise AssertionError("inconsistent assignment")
+    return result, rest

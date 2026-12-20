@@ -38,9 +38,9 @@ Frozen deployments are excluded through the final day of each freeze. Scans can 
 
 The planner estimates loss until the next regular maintenance window, assuming current criticality and exploit flags persist. It pools potential savings across deployments for each target of a wren, heron or crane package. Upgrades to that target share one slot. Each plain upgrade uses a separate slot.
 
-For each proposed fix, the solver checks both the upgraded releases’ requirements and the constraints their clients place on them. It adds companion upgrades on the same deployment when needed, trying alternate versions if a dependency or the slot budget rules out a choice. Unrelated requirements between unchanged packages do not block the fix. A plan preserves all upgrades it has already selected.
+For each proposed fix, the solver checks both the upgraded releases’ requirements and the constraints their clients place on them. It removes versions with no compatible neighbour, separates independent dependency groups and searches the alternatives for any remaining conflicts. Unrelated requirements between unchanged packages do not block the fix. A plan preserves all upgrades it has already selected.
 
-Risk ranking is a heuristic. A group of upgrades with zero or negative estimated benefit is deferred until the profitable choices have been considered. While capacity remains, the planner also considers those deferred fixes to meet rule 4.
+The planner ranks proposed sets by estimated loss avoided per additional slot, including companion upgrades. When a proposal needs multiple slots, the solver also looks for cheaper alternatives under smaller budgets. A shared target can become free after another deployment selects it. Risk ranking is a heuristic. A group with zero or negative estimated benefit is deferred until the profitable choices have been considered. While capacity remains, the planner also considers those deferred fixes to meet rule 4.
 
 ## Artwork and reference materials
 

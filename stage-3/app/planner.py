@@ -3,8 +3,11 @@
 from bisect import bisect_left
 from collections import defaultdict
 from itertools import accumulate
+from math import lcm
 
 from .solver import Graph, find_set, indices
+
+UNITS = lcm(*range(1, 31))
 
 
 def _spans(versions, ranges):
@@ -154,29 +157,14 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
             candidates.append((did, p, fixes, closing))
 
     preferred = {}
-
-    def priority(item):
-        did, p, _, closing = item
-        benefit = gains[did, p]
-        # Closing indices are newest first, so equal scores prefer newer.
-        best = max(closing, key=benefit.__getitem__)
-        score = benefit[best]
-        if p in pooled and score > 0:
-            totals = pooled[p]
-            best = max((i for i in closing if benefit[i] > 0),
-                       key=lambda i: (totals[i], benefit[i]))
-            score = totals[best]
-        preferred[did, p] = best
-        return -score, -benefit[best], did, p
-
     paid = {}
     remaining = slots
     upgrades = []
 
-    def attempt(did, root, fixes, mandatory):
-        nonlocal remaining
+    def choose(did, root, fixes):
+        """Compare the preferred fix with feasible lower-cost alternatives."""
         if root not in domains[did]:
-            return False
+            return None
         scale = horizons[did] * deployments[did]["criticality"]
 
         def gain(p, i):
@@ -195,8 +183,6 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
                 already_paid = bool(free & (1 << i))
                 return (already_paid and (own > 0 or p != root), shared, own, i)
 
-            # Try profitable paid targets and the precomputed favourite
-            # before sorting the remaining alternatives.
             if p == root:
                 for i in sorted(indices(bits & free), key=rank, reverse=True):
                     if gain(p, i) > 0:
@@ -208,14 +194,53 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
                     bits ^= 1 << first
             yield from sorted(indices(bits), key=rank, reverse=True)
 
-        result = find_set(graph, current[did], domains[did], root, fixes,
-                          remaining, paid, order)
-        if result is None:
-            return False
-        assignments, rest = result
-        if not mandatory and sum(gain(p, i) for p, i in assignments.items()) <= 0:
-            return True
+        budget = remaining
+        best = None
+        # Every cheaper proposal must cost at least one less slot. Each
+        # search is exhaustive for feasibility at that budget. A positive
+        # zero-cost fix takes priority over spending another shared slot.
+        floor = 0 if paid.get(root, 0) & fixes else 1
+        while budget >= floor:
+            result = find_set(graph, current[did], domains[did], root, fixes,
+                              budget, paid, order)
+            if result is None:
+                break
+            assignments, rest = result
+            used = sum(not (paid.get(p, 0) & (1 << i))
+                       for p, i in assignments.items())
+            net = sum(gain(p, i) for p, i in assignments.items())
+            projected = net
+            i = assignments[root]
+            if root in pooled and gain(root, i) > 0 and net > 0:
+                projected += pooled[root][i] - gain(root, i)
+            # Exact comparison with a common denominator for 1..30 slots.
+            rate = projected * UNITS // used if used and projected > 0 else projected * UNITS
+            priority = (used == 0 and net > 0, rate, net, -used)
+            if best is None or priority > best[0]:
+                best = priority, assignments, rest
+            budget = used - 1
+        return best
 
+    # Check each deployment's best target before sorting the queue. If
+    # today's highest-ranked release requires another package, the score
+    # includes the cost and benefit of the entire compatible set.
+    queue = []
+    for did, p, fixes, closing in candidates:
+        benefit = gains[did, p]
+        best = max(closing, key=benefit.__getitem__)
+        if p in pooled and benefit[best] > 0:
+            totals = pooled[p]
+            best = max((i for i in closing if benefit[i] > 0),
+                       key=lambda i: (totals[i], benefit[i]))
+        preferred[did, p] = best
+        proposal = choose(did, p, fixes)
+        if proposal is not None:
+            (_, rate, net, _), _, _ = proposal
+            queue.append((-rate, -net, did, p, fixes, domains[did], proposal))
+
+    def commit(did, proposal):
+        nonlocal remaining
+        _, assignments, rest = proposal
         domains[did] = rest
         for p, i in sorted(assignments.items()):
             bit = 1 << i
@@ -224,19 +249,29 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
             if p[0] != "plain":
                 paid[p] = paid.get(p, 0) | bit
             upgrades.append((did, p, versions[p][i]))
-        return False
 
-    # A failed feasibility search cannot become feasible later. A later
-    # extension plus the intervening upgrades of that same deployment would
-    # have been a valid set now, within today's remaining slot budget.
-    # Revisit deferred sets whose total benefit was zero or negative.
+    # Constraints on a deployment can only tighten. A previously
+    # impossible addition cannot become affordable by sharing, since the
+    # intervening plan pays at least the slots that sharing would save.
+    # Reprice feasible choices when the deployment or shared costs change.
     deferred = []
-    for did, p, fixes, _ in sorted(candidates, key=priority):
-        candidate = did, p, fixes
-        if attempt(*candidate, mandatory=False):
-            deferred.append(candidate)
+    queue.sort(key=lambda row: row[:4])
+    for _, _, did, p, fixes, original, proposal in queue:
+        if not remaining and not (fixes & paid.get(p, 0)):
+            continue
+        if (domains[did] is not original or len(proposal[1]) > remaining
+                or (p[0] != "plain" and paid)):
+            proposal = choose(did, p, fixes)
+        if proposal is None:
+            continue
+        if proposal[0][2] > 0:
+            commit(did, proposal)
+        else:
+            deferred.append((did, p, fixes))
     for candidate in deferred:
         if not remaining:
             break
-        attempt(*candidate, mandatory=True)
+        proposal = choose(*candidate)
+        if proposal is not None:
+            commit(candidate[0], proposal)
     return upgrades
