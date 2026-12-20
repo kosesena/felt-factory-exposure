@@ -4,9 +4,15 @@ State changes only through apply(event). Events are validated before they are
 built, so the same events replayed from the journal give the same state.
 """
 
+import json
+
 from app import validate as v
 
 RESET_FIELDS = ("teams", "deployments", "feed_token", "scanner_token", "ops_token")
+
+
+def _dumps(value):
+    return json.dumps(value, separators=(",", ":"), allow_nan=False)
 
 
 def fix_days(severity):
@@ -53,6 +59,11 @@ class State:
         # to walk on every request.
         self._totals = {}      # deployment id -> see _totals_of
         self._inputs = {}      # deployment id -> exposure rows for the planner
+        # JSON text of the large parts of a snapshot, serialized once.
+        self._deployment_text = {}
+        self._exposure_text = {}
+        self._release_text = []
+        self._plan_text = []
 
     # -- construction -----------------------------------------------------
 
@@ -107,36 +118,46 @@ class State:
         state.order = sorted(state.deployments)
         return state
 
-    def snapshot(self):
-        return {
-            "day": self.day,
-            "teams": self.teams,
-            "deployments": [
-                [
+    def snapshot_text(self):
+        """The whole state as JSON text, which from_snapshot reads back."""
+        for deployment_id, d in self.deployments.items():
+            if deployment_id not in self._deployment_text:
+                self._deployment_text[deployment_id] = _dumps([
                     deployment_id,
                     d["team_id"],
                     d["criticality"],
                     d["windows"],
                     [[n, v.format_version(x)] for n, x in d["packages"].items()],
                     d["last_scan_day"],
-                ]
-                for deployment_id, d in self.deployments.items()
-            ],
+                ])
+        for deployment_id, open_ in self.exposures.items():
+            if deployment_id not in self._exposure_text:
+                self._exposure_text[deployment_id] = _dumps([
+                    [deployment_id, advisory_id, opened, fix_by]
+                    for advisory_id, (opened, fix_by) in open_.items()
+                ])[1:-1]
+        small = _dumps({
+            "day": self.day,
+            "teams": self.teams,
             "current": [[c, t] for c, t in self.current.items()],
             "held": sorted(self.held),
-            "releases": [
-                [package, v.format_version(version), day]
-                for package, versions in self.releases.items()
-                for version, day in versions.items()
-            ],
             "advisories": [self.advisory_view(a) for a in self.advisories],
-            "exposures": [
-                [deployment_id, advisory_id, opened, fix_by]
-                for deployment_id, open_ in self.exposures.items()
-                for advisory_id, (opened, fix_by) in open_.items()
-            ],
-            "plans": [[day, slots, ups] for day, (slots, ups) in self.plans.items()],
-        }
+        })
+        return '%s,"deployments":[%s],"releases":[%s],"exposures":[%s],"plans":[%s]}' % (
+            small[:-1],
+            ",".join(self._deployment_text[d] for d in self.deployments),
+            ",".join(self._release_text),
+            ",".join(filter(None, (self._exposure_text[d] for d in self.exposures))),
+            ",".join(self._plan_text),
+        )
+
+    def _add_release(self, package, version, day):
+        self.releases.setdefault(package, {})[version] = day
+        self._release_text.append(_dumps([package, v.format_version(version), day]))
+
+    def _add_plan(self, day, slots, upgrades):
+        self.plans[day] = (slots, upgrades)
+        self._plan_text.append(_dumps([day, slots, upgrades]))
 
     @classmethod
     def from_snapshot(cls, data):
@@ -156,12 +177,13 @@ class State:
             state._give_token(caller, token)
         state.held.update(data["held"])
         for package, version, day in data["releases"]:
-            state.releases.setdefault(package, {})[v.parse_version(version)] = day
+            state._add_release(package, v.parse_version(version), day)
         for item in data["advisories"]:
             state._store_advisory(item)
         for deployment_id, advisory_id, opened, fix_by in data["exposures"]:
             state.exposures.setdefault(deployment_id, {})[advisory_id] = (opened, fix_by)
-        state.plans = {day: (slots, ups) for day, slots, ups in data["plans"]}
+        for day, slots, upgrades in data["plans"]:
+            state._add_plan(day, slots, upgrades)
         return state
 
     # -- changes ----------------------------------------------------------
@@ -173,6 +195,7 @@ class State:
     def _exposures_changed(self, deployment_id):
         self._totals.pop(deployment_id, None)
         self._inputs.pop(deployment_id, None)
+        self._exposure_text.pop(deployment_id, None)
 
     def _store_advisory(self, item):
         advisory_id = item["advisory_id"]
@@ -191,7 +214,7 @@ class State:
 
     def _apply_release(self, event):
         version = v.parse_version(event["version"])
-        self.releases.setdefault(event["package"], {})[version] = event["day"]
+        self._add_release(event["package"], version, event["day"])
 
     def _apply_advisory(self, event):
         day = event["day"]
@@ -235,18 +258,20 @@ class State:
                     )
         self.exposures[deployment_id] = after
         self._exposures_changed(deployment_id)
+        self._deployment_text.pop(deployment_id, None)
 
     def _apply_change(self, event):
         deployment = self.deployments[event["deployment_id"]]
         for name in ("criticality", "windows"):
             if name in event:
                 deployment[name] = event[name]
+        self._deployment_text.pop(event["deployment_id"], None)
 
     def _apply_token(self, event):
         self._give_token(event["caller"], event["token"])
 
     def _apply_plan(self, event):
-        self.plans[event["day"]] = (event["slots"], event["upgrades"])
+        self._add_plan(event["day"], event["slots"], event["upgrades"])
 
     # -- views ------------------------------------------------------------
 

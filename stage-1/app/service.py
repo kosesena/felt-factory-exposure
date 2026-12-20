@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 from urllib.parse import parse_qs, unquote
 
 from app import validate as v
@@ -16,6 +17,7 @@ from app.state import State
 from app.store import dumps
 
 _LIMIT = re.compile(r"[0-9]{1,9}")
+EXPORT_INTERVAL = 0.1  # seconds between export builds, at least
 
 
 def _reject_constant(name):
@@ -194,6 +196,8 @@ class Service:
     def __init__(self, store):
         self.store = store
         self.lock = threading.Lock()
+        self.export_lock = threading.Lock()  # one build at a time; taken first
+        self.next_build = 0.0
         # (method, path pattern, roles, kind of id in the path, handler)
         self.routes = [
             ("POST", ("tokens",), ("ops",), None, (_token_body, _token)),
@@ -232,9 +236,7 @@ class Service:
                 self.store.replace(state, [])
             return 204, b""
         if method == "GET" and parts == ("_test", "export"):
-            arrived = self.store.builds  # before queueing for the lock
-            with self.lock:
-                return 200, self.store.export(arrived)
+            return 200, self._export()
         if method == "POST" and parts == ("_test", "import"):
             document = parse_json(raw)
             with self.lock:
@@ -259,6 +261,22 @@ class Service:
             if method == "GET":
                 return 200, dumps(handler(caller, path_id, query)).encode("ascii")
             return self._post(caller, parts, id_kind, path_id, handler, key, raw)
+
+    def _export(self):
+        arrived = self.store.builds  # before any waiting
+        document = self.store.shared_export(arrived)
+        if document is None:
+            with self.export_lock:
+                document = self.store.shared_export(arrived)
+                if document is None:
+                    # Spacing the builds leaves time for other requests while
+                    # many clients export a state that keeps changing.
+                    time.sleep(max(0.0, self.next_build - time.monotonic()))
+                    self.next_build = time.monotonic() + EXPORT_INTERVAL
+                    with self.lock:
+                        captured = self.store.capture()
+                    document = self.store.build(captured)
+        return document
 
     def _authenticate(self, authorization):
         scheme, _, token = (authorization or "").partition(" ")
