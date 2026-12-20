@@ -493,13 +493,11 @@ class Service:
             if as_of is None:
                 ids = state.open_ids(deployment_id, ecosystem)
             else:
-                ids = state.ever_ids(deployment_id, ecosystem)
+                ids = state.ids_at(deployment_id, as_of, ecosystem)
             start = 0
             if after is not None and deployment_id == after[0]:
                 start = bisect_right(ids, after[1])
             for index in range(start, len(ids)):
-                if as_of is not None and state.open_at(deployment_id, ids[index], as_of) is None:
-                    continue
                 if len(page) == limit:
                     return {"exposures": page, "has_more": True}
                 page.append(state.exposure_view(deployment_id, ids[index], as_of))

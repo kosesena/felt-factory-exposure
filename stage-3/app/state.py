@@ -6,24 +6,31 @@ built, so the same events replayed from the journal give the same state.
 A package is the tuple (ecosystem, name). Versions are compared by their keys
 (see versions.py) and shown as the request that gave them wrote them.
 
-The past is kept in two append-only lists, so that reads can ask how things
-stood at the end of an earlier day:
+The past is kept as one append-only list of rows, so that reads can ask how
+things stood at the end of an earlier day:
   ["h", deployment, day, criticality, windows, packages, last scan day]
       a deployment's record from that day until its next one;
   ["x", deployment, advisory, opened, closed, fix_by]
       an exposure open at the end of the days opened <= d < closed.
+A day is closed when a later one is accepted, and can no longer change. Two
+more rows are written then, so that no read has to walk the exposures:
+  ["o", deployment, day, open advisories as a hex bit set]
+      only when the set differs from the deployment's previous one;
+  ["s", day, open, exploited, weight, [[fix_by, count, weight], ...]]
+      the fleet's totals, with those that can fall overdue grouped by fix_by.
 """
 
 import json
 from bisect import bisect_left, bisect_right
+from itertools import accumulate
 
 from app import validate as v
 from app.stream import Stream
 from app.versions import ECOSYSTEMS, ecosystem_of, parse
 
 RESET_FIELDS = ("teams", "deployments", "feed_token", "scanner_token", "ops_token")
-# Parsed past records and past summaries kept for repeated reads.
-_CACHED = 2048
+# Parsed past records kept for repeated reads.
+_CACHED = 16384
 
 
 def _dumps(value):
@@ -104,21 +111,27 @@ class State:
         self.by_package = {}   # package -> [advisory id]
         self.exposures = {}    # deployment id -> {advisory id: (opened_day, fix_by)}
         self.plans = {}        # day -> (slots, upgrades)
-        # History: per deployment, the days, criticalities and rows of earlier
-        # records, and the closed exposures.
+        # History, see the module's rows.
         self.history = Stream()
-        self._past_days = {}
-        self._past_criticality = {}
+        self._past_days = {}   # deployment -> days of its earlier records
         self._past_rows = {}
         self._closed = {}      # deployment -> {advisory: [(opened, closed, fix_by)]}
         self._records = {}     # (deployment, index) -> parsed past record
-        self._past_summaries = {}
+        self._mask_days = {}   # deployment -> days its open set changed
+        self._masks = {}       # deployment -> the open sets, as bit sets
+        self._total_days = []  # closed days
+        self._day_totals = []  # per closed day, see _add_history
+        self._changed = set()  # deployments whose open set may have changed
+        # Advisory bit positions, in publication order.
+        self._advisory_ids = []
+        self._advisory_bit = {}
+        self._ecosystem_mask = {e: 0 for e in ECOSYSTEMS}
         # Per-deployment caches: there can be 180,000 open exposures, too many
         # to walk on every request.
         self._totals = {}      # deployment id -> see _totals_of
+        self._groups = {}      # deployment id -> see _group_of
         self._inputs = {}      # deployment id -> exposure rows for the planner
         self._sorted = {}      # deployment id -> see open_ids
-        self._ever = {}        # deployment id -> see ever_ids
         # JSON text of the large parts of a snapshot, serialized once.
         self._deployment_text = {}
         self._exposure_text = {}
@@ -249,15 +262,30 @@ class State:
     def _add_history(self, row):
         text = _dumps(row)
         self.history.add(text)
-        if row[0] == "h":
-            _, deployment_id, day, criticality = row[:4]
+        kind = row[0]
+        if kind == "h":
+            _, deployment_id, day = row[:3]
             self._past_days.setdefault(deployment_id, []).append(day)
-            self._past_criticality.setdefault(deployment_id, []).append(criticality)
             self._past_rows.setdefault(deployment_id, []).append(text)
-        else:
+        elif kind == "x":
             _, deployment_id, advisory_id, opened, closed, fix_by = row
             closed_here = self._closed.setdefault(deployment_id, {})
             closed_here.setdefault(advisory_id, []).append((opened, closed, fix_by))
+        elif kind == "o":
+            _, deployment_id, day, bits = row
+            self._mask_days.setdefault(deployment_id, []).append(day)
+            self._masks.setdefault(deployment_id, []).append(int(bits, 16))
+        else:
+            _, day, count, exploited, weight, groups = row
+            self._total_days.append(day)
+            self._day_totals.append((
+                count,
+                exploited,
+                weight,
+                [group[0] for group in groups],
+                list(accumulate(group[1] for group in groups)),
+                list(accumulate(group[2] for group in groups)),
+            ))
 
     @classmethod
     def from_snapshot(cls, data, history):
@@ -292,13 +320,71 @@ class State:
             state._add_plan(day, slots, upgrades)
         for row in history:
             state._add_history(row)
+        # The current day is still open: check every set it may have changed,
+        # including one it has emptied.
+        state._changed = set(state.exposures) | set(state._masks)
         return state
 
     # -- changes ----------------------------------------------------------
 
     def apply(self, event):
+        if event["day"] > self.day:
+            self._close_day()
         getattr(self, "_apply_" + event["type"])(event)
         self.day = max(self.day, event["day"])
+
+    def _group_of(self, deployment_id):
+        """(open, exploited, weight, {fix_by: [count, weight]}), at criticality
+        1 and before any overdue factor."""
+        cached = self._groups.get(deployment_id)
+        if cached is None:
+            open_ = self.exposures[deployment_id]
+            exploited = weights = 0
+            by_fix = {}
+            for advisory_id, (_, fix_by) in open_.items():
+                advisory = self.advisories[advisory_id]
+                weight = advisory["severity"]
+                if advisory["exploited_day"] is not None:
+                    exploited += 1
+                    weight *= 10
+                weights += weight
+                group = by_fix.get(fix_by)
+                if group is None:
+                    by_fix[fix_by] = [1, weight]
+                else:
+                    group[0] += 1
+                    group[1] += weight
+            cached = self._groups[deployment_id] = (len(open_), exploited, weights, by_fix)
+        return cached
+
+    def _close_day(self):
+        """Record how the current day ends, before a later one is accepted."""
+        for deployment_id in sorted(self._changed):
+            mask = 0
+            for advisory_id in self.exposures.get(deployment_id, ()):
+                mask |= 1 << self._advisory_bit[advisory_id]
+            known = self._masks.get(deployment_id)
+            if mask != (known[-1] if known else 0):
+                self._add_history(["o", deployment_id, self.day, "%x" % mask])
+        self._changed.clear()
+
+        total = exploited = weight = 0
+        merged = {}
+        for deployment_id in self.exposures:
+            count, known_count, weights, by_fix = self._group_of(deployment_id)
+            criticality = self.deployments[deployment_id]["criticality"]
+            total += count
+            exploited += known_count
+            weight += weights * criticality
+            for fix_by, (number, part) in by_fix.items():
+                group = merged.get(fix_by)
+                if group is None:
+                    merged[fix_by] = [number, part * criticality]
+                else:
+                    group[0] += number
+                    group[1] += part * criticality
+        groups = [[fix_by, *merged[fix_by]] for fix_by in sorted(merged)]
+        self._add_history(["s", self.day, total, exploited, weight, groups])
 
     def _retire(self, deployment_id, day):
         """Before a deployment's record changes on `day`, keep the earlier one."""
@@ -319,8 +405,9 @@ class State:
         self._totals.pop(deployment_id, None)
         self._inputs.pop(deployment_id, None)
         self._sorted.pop(deployment_id, None)
-        self._ever.pop(deployment_id, None)
+        self._groups.pop(deployment_id, None)
         self._exposure_text.pop(deployment_id, None)
+        self._changed.add(deployment_id)
 
     def _store_advisory(self, item):
         advisory_id = item["advisory_id"]
@@ -338,6 +425,9 @@ class State:
             "exploited_day": item["exploited_day"],
         }
         self.by_package.setdefault(package, []).append(advisory_id)
+        bit = self._advisory_bit[advisory_id] = len(self._advisory_ids)
+        self._advisory_ids.append(advisory_id)
+        self._ecosystem_mask[package[0]] |= 1 << bit
 
     def _apply_release(self, event):
         package = (ecosystem_of(event), event["package"])
@@ -382,6 +472,7 @@ class State:
         for deployment_id, open_ in self.exposures.items():
             if advisory_id in open_:
                 self._totals.pop(deployment_id, None)
+                self._groups.pop(deployment_id, None)
 
     def _apply_scan(self, event):
         day = event["day"]
@@ -541,30 +632,33 @@ class State:
             "exploited_day": a["exploited_day"],
         }
 
-    def _by_ecosystem(self, ids):
-        grouped = {e: [] for e in ECOSYSTEMS}
-        grouped[None] = ids
-        for advisory_id in ids:
-            grouped[self.advisories[advisory_id]["package"][0]].append(advisory_id)
-        return grouped
-
     def open_ids(self, deployment_id, ecosystem=None):
         """Open advisory ids of a deployment, sorted, optionally of one ecosystem."""
         cached = self._sorted.get(deployment_id)
         if cached is None:
-            cached = self._sorted[deployment_id] = self._by_ecosystem(
-                sorted(self.exposures.get(deployment_id, ()))
-            )
+            ids = sorted(self.exposures.get(deployment_id, ()))
+            cached = self._sorted[deployment_id] = {e: [] for e in ECOSYSTEMS}
+            cached[None] = ids
+            for advisory_id in ids:
+                cached[self.advisories[advisory_id]["package"][0]].append(advisory_id)
         return cached[ecosystem]
 
-    def ever_ids(self, deployment_id, ecosystem=None):
-        """Like open_ids, for every exposure the deployment has or had."""
-        cached = self._ever.get(deployment_id)
-        if cached is None:
-            ids = set(self.exposures.get(deployment_id, ()))
-            ids.update(self._closed.get(deployment_id, ()))
-            cached = self._ever[deployment_id] = self._by_ecosystem(sorted(ids))
-        return cached[ecosystem]
+    def ids_at(self, deployment_id, day, ecosystem=None):
+        """Like open_ids, at the end of a closed day."""
+        days = self._mask_days.get(deployment_id)
+        index = bisect_right(days, day) - 1 if days else -1
+        if index < 0:
+            return []
+        mask = self._masks[deployment_id][index]
+        if ecosystem is not None:
+            mask &= self._ecosystem_mask[ecosystem]
+        ids = []
+        while mask:
+            low = mask & -mask
+            ids.append(self._advisory_ids[low.bit_length() - 1])
+            mask ^= low
+        ids.sort()
+        return ids
 
     def exposure_view(self, deployment_id, advisory_id, as_of=None):
         """An open exposure, or one that was open at the end of `as_of`."""
@@ -637,60 +731,22 @@ class State:
         }
 
     def _past_summary(self, day):
-        """A day before the highest one can no longer change, so it is kept."""
-        cached = self._past_summaries.get(day)
-        if cached is not None:
-            return cached
-        # advisory id -> (severity, exploited by that day)
-        known = {
-            advisory_id: (
-                a["severity"],
-                a["exploited_day"] is not None and a["exploited_day"] <= day,
-            )
-            for advisory_id, a in self.advisories.items()
-        }
-        total = overdue = exploited = risk = 0
-        for deployment_id, deployment in self.deployments.items():
-            found = [
-                (advisory_id, fix_by)
-                for advisory_id, (opened, fix_by) in self.exposures.get(deployment_id, {}).items()
-                if opened <= day
-            ]
-            for advisory_id, intervals in self._closed.get(deployment_id, {}).items():
-                index = bisect_left(intervals, (day + 1,)) - 1
-                if index >= 0 and day < intervals[index][1]:
-                    found.append((advisory_id, intervals[index][2]))
-            if not found:
-                continue
-            weights = 0
-            for advisory_id, fix_by in found:
-                weight, is_exploited = known[advisory_id]
-                if is_exploited:
-                    exploited += 1
-                    weight *= 10
-                if day > fix_by:
-                    overdue += 1
-                    weight *= 5
-                weights += weight
-            index = self._past_index(deployment_id, day)
-            criticality = (
-                deployment["criticality"]
-                if index is None
-                else self._past_criticality[deployment_id][index]
-            )
-            total += len(found)
-            risk += weights * criticality
-        summary = {
+        """From the totals of the last day closed at or before `day`: since
+        then only the passing of fix-by days has changed them."""
+        total, exploited, weight, fix_bys, counts, weights = self._day_totals[
+            bisect_right(self._total_days, day) - 1
+        ]
+        late = bisect_left(fix_bys, day)  # how many of these days have passed
+        overdue = counts[late - 1] if late else 0
+        # An overdue exposure weighs five times as much: four times extra.
+        extra = 4 * weights[late - 1] if late else 0
+        return {
             "day": day,
             "open_exposures": total,
             "overdue": overdue,
             "exploited_open": exploited,
-            "risk": risk,
+            "risk": weight + extra,
         }
-        if len(self._past_summaries) >= _CACHED:
-            self._past_summaries.clear()
-        self._past_summaries[day] = summary
-        return summary
 
     def planner_inputs(self):
         """The shapes app.planner.plan_upgrades takes.

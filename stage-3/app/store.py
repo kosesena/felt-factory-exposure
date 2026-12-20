@@ -27,7 +27,7 @@ from app.state import State, upgrade_stage1, upgrade_stage2
 from app.stream import Stream
 from app import validate as v
 
-FORMAT = "exposure-state-5"
+FORMAT = "exposure-state-6"
 STAGE_2_FORMAT = "exposure-state-4"
 STAGE_1_FORMAT = "exposure-state-3"
 # Fixed so that any instance of this service accepts another's export.
