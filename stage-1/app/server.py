@@ -74,8 +74,14 @@ class Handler(BaseHTTPRequestHandler):
             head.append(f"Content-Length: {len(payload)}")
         if self.close_connection:
             head.append("Connection: close")
-        # One write, so keep-alive clients never wait on a delayed ACK.
-        self.wfile.write(("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + payload)
+        header = ("\r\n".join(head) + "\r\n\r\n").encode("latin-1")
+        if len(payload) > 65536:
+            # Not copied: many clients may be sent the same export at once.
+            self.wfile.write(header)
+            self.wfile.write(payload)
+        else:
+            # One write, so keep-alive clients never wait on a delayed ACK.
+            self.wfile.write(header + payload)
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _serve
 

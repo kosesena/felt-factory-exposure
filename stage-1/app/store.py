@@ -6,17 +6,22 @@ line is written and synced before the response is sent. A line cut short by a
 kill was never answered and is dropped on load.
 
 A reply is [caller, key, path, body digest, status, response text].
+
+An export is compressed, because up to 50 clients may fetch it at once, and
+signed, so that only a document this service produced is imported.
 """
 
+import base64
 import hashlib
 import hmac
 import json
 import os
+import zlib
 
 from app.state import State
 from app import validate as v
 
-FORMAT = "exposure-state-1"
+FORMAT = "exposure-state-2"
 # Fixed so that any instance of this service accepts another's export.
 _EXPORT_KEY = b"exposure-state-transfer-v1"
 _sync = getattr(os, "fdatasync", os.fsync)
@@ -26,14 +31,8 @@ def dumps(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False)
 
 
-def _canonical(value):
-    """Key order does not matter: a client may reorder the export's objects."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
-def _mac(state_text, replies_digest):
-    message = (state_text + "\n" + replies_digest).encode("ascii")
-    return hmac.new(_EXPORT_KEY, message, hashlib.sha256).hexdigest()
+def _mac(data):
+    return hmac.new(_EXPORT_KEY, data.encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def _write_all(fd, data):
@@ -43,13 +42,19 @@ def _write_all(fd, data):
 
 
 class Store:
-    """Not thread safe: the caller holds one lock around every use."""
+    """Not thread safe: the caller holds one lock around every use.
+
+    The one exception is reading `builds` before taking the lock, see export().
+    """
 
     def __init__(self, directory):
         os.makedirs(directory, exist_ok=True)
         self.directory = directory
         self.path = os.path.join(directory, "journal.jsonl")
         self.fd = None
+        self.builds = 0         # exports built so far
+        self._export = None     # (build number, document)
+        self._current = False   # nothing has changed since that build
         if os.path.exists(self.path):
             self._load()
         else:
@@ -59,13 +64,13 @@ class Store:
         self.state = state
         self.replies = {}
         self.lines = []
-        self.digest = hashlib.sha256()
+        self._current = False
 
     def _remember(self, reply, line):
         caller, key, path, body_digest, status, response = reply
         self.replies[(caller, key)] = (path, body_digest, status, response)
         self.lines.append(line)
-        self.digest.update(line.encode("ascii") + b"\n")
+        self._current = False
 
     def _open(self):
         if self.fd is not None:
@@ -130,30 +135,43 @@ class Store:
             self._remember(reply, line)
         self._open()
 
-    def export(self):
-        state_text = _canonical(self.state.snapshot())
-        mac = _mac(state_text, self.digest.hexdigest())
-        document = '{"format":"%s","mac":"%s","state":%s,"replies":[%s]}' % (
-            FORMAT,
-            mac,
-            state_text,
+    def export(self, arrived):
+        """The export document. `arrived` is `builds` as the request came in.
+
+        A document is shared when nothing has changed since it was built, or
+        when it was built after this request arrived: it then shows a state
+        that held while the request was in flight. So a burst of exports
+        costs at most two builds, even with changes running alongside.
+        """
+        if self._export is not None:
+            built, document = self._export
+            if self._current or built > arrived:
+                return document
+        self.builds += 1
+        payload = '{"state":%s,"replies":[%s]}' % (
+            dumps(self.state.snapshot()),
             ",".join(self.lines),
         )
-        return document.encode("ascii")
+        data = base64.b64encode(zlib.compress(payload.encode("ascii"), 1)).decode("ascii")
+        document = (
+            '{"format":"%s","mac":"%s","data":"%s"}' % (FORMAT, _mac(data), data)
+        ).encode("ascii")
+        self._export = (self.builds, document)
+        self._current = True
+        return document
 
     def import_document(self, document):
-        v.fields(document, ("format", "mac", "state", "replies"))
-        mac = document["mac"]
-        replies = v.array(document["replies"])
-        if document["format"] != FORMAT or not isinstance(mac, str) or not mac.isascii():
+        v.fields(document, ("format", "mac", "data"))
+        mac, data = document["mac"], document["data"]
+        if not (
+            document["format"] == FORMAT
+            and isinstance(mac, str)
+            and isinstance(data, str)
+            and mac.isascii()
+            and data.isascii()
+            and hmac.compare_digest(mac, _mac(data))
+        ):
             raise v.invalid("not an export of this service")
-        try:
-            digest = hashlib.sha256()
-            for reply in replies:
-                digest.update(dumps(reply).encode("ascii") + b"\n")
-            expected = _mac(_canonical(document["state"]), digest.hexdigest())
-        except (ValueError, RecursionError):
-            raise v.invalid("not an export of this service") from None
-        if not hmac.compare_digest(mac, expected):
-            raise v.invalid("not an export of this service")
-        self.replace(State.from_snapshot(document["state"]), replies)
+        # Signed by this service, so its contents can be trusted.
+        payload = json.loads(zlib.decompress(base64.b64decode(data)))
+        self.replace(State.from_snapshot(payload["state"]), payload["replies"])

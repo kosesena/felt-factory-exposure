@@ -232,8 +232,9 @@ class Service:
                 self.store.replace(state, [])
             return 204, b""
         if method == "GET" and parts == ("_test", "export"):
+            arrived = self.store.builds  # before queueing for the lock
             with self.lock:
-                return 200, self.store.export()
+                return 200, self.store.export(arrived)
         if method == "POST" and parts == ("_test", "import"):
             document = parse_json(raw)
             with self.lock:
