@@ -48,7 +48,7 @@ def _index(day, versions, published):
     return list(accumulate(changes[:-1])), masks, details
 
 
-def _best_target(current, horizon, open_items, costs, masks, details):
+def _best_target(current, horizon, open_items, available, costs, masks, details):
     """Minimize remaining loss up to (but excluding) the next window.
 
     Hold known exploit flags constant. A newly opened exposure cannot be
@@ -58,7 +58,7 @@ def _best_target(current, horizon, open_items, costs, masks, details):
     penalties = None
     before = costs[current] * horizon
     # If the newest release is clean, every overdue penalty disappears.
-    clean = not masks[-1]
+    clean = available[-1] and not masks[-1]
     for aid, days_left in open_items:
         late_days = horizon - max(0, days_left)
         if late_days <= 0:
@@ -84,7 +84,7 @@ def _best_target(current, horizon, open_items, costs, masks, details):
     for target in range(len(costs) - 1, current, -1):
         if penalties is not None:
             penalty -= penalties[target + 1]
-        if masks[current] & ~masks[target]:
+        if available[target] and masks[current] & ~masks[target]:
             after = costs[target] * horizon + penalty
             if best is None or after < best[0]:
                 best = after, target
@@ -104,7 +104,9 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
     horizons = {}
     for did, deployment in deployments.items():
         windows = deployment["windows"]
-        if weekday in windows:
+        if weekday in windows and not any(
+            start <= day <= end for start, end in deployment["frozen"]
+        ):
             horizons[did] = min((w - weekday) % 7 or 7 for w in windows)
 
     grouped = defaultdict(lambda: defaultdict(list))
@@ -120,9 +122,18 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
     for aid, advisory in advisories.items():
         published[advisory["package"]].append((aid, advisory))
 
-    choices = []
+    # One group per slot. Each deployment nominates its best fixing target
+    # once per package, so no two slots compete for the same installation.
+    groups = defaultdict(list)
     for package, affected in grouped.items():
-        versions = [v for v, released in releases.get(package, ()) if released <= day]
+        # A scan can report a yanked version. Keep its position in the
+        # advisory index even though it must never be chosen as a target.
+        versions = []
+        available = []
+        for version, released, yanked in releases.get(package, ()):
+            if released <= day:
+                versions.append(version)
+                available.append(not yanked)
         if len(versions) < 2:
             continue
         index = _index(day, versions, published[package])
@@ -131,12 +142,24 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
             current = bisect_left(versions, deployment["packages"][package])
             if current >= len(versions) - 1:
                 continue
-            result = _best_target(current, horizons[did], items, *index)
+            result = _best_target(current, horizons[did], items, available, *index)
             if result is not None:
                 benefit, target = result
-                # Rule 4 also applies to zero and negative net benefits.
-                choices.append((-benefit * deployment["criticality"], did,
-                                package, versions[target]))
+                owner = did if package[0] == "plain" else None
+                groups[package, target, owner].append(
+                    (did, benefit * deployment["criticality"], versions[target])
+                )
 
+    # Rank the aggregate loss avoided by a slot. Include nonpositive
+    # candidates to satisfy rule 4 even if no profitable fixes remain.
+    choices = []
+    for (package, target, _), members in groups.items():
+        members.sort()
+        total = sum(benefit for _, benefit, _ in members)
+        choices.append((-total, members[0][0], package, target, members))
     choices.sort()
-    return [(did, package, version) for _, did, package, version in choices[:slots]]
+    return [
+        (did, package, version)
+        for _, _, package, _, members in choices[:slots]
+        for did, _, version in members
+    ]
