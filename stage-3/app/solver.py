@@ -276,6 +276,52 @@ def _direct_fit(graph, current, domains, root, targets, remaining, paid):
     return False
 
 
+def _capacity_shortfall(graph, current, options, pending):
+    """Can too few neighbour versions serve the forced packages together?"""
+    optional = {q for q, bits in options.items() if bits & current[q]}
+    if not optional:
+        return False
+
+    layers = {}
+    demand = 0
+    for p in sorted(pending):
+        # Count p only if *every* choice disallows staying put on at
+        # least one optional neighbour. The neighbour can vary by choice.
+        support = {}
+        choices = options[p]
+        while choices:
+            i = choices.bit_length() - 1
+            choices ^= 1 << i
+            needs_move = False
+            for q, allowed in graph.links[p][i].items():
+                if q in optional and not allowed & current[q]:
+                    needs_move = True
+                    support[q] = support.get(q, 0) | (allowed & options[q])
+            if not needs_move:
+                break
+        else:
+            # A solution must serve each such p on at least one q.
+            # Merge p's alternatives so each q version counts p once.
+            # Layer k holds the versions serving at least k+1 packages.
+            demand += 1
+            for q, mask in support.items():
+                counts = layers.setdefault(q, [])
+                for k, seen in enumerate(counts):
+                    counts[k] = seen | mask
+                    mask &= seen
+                    if not mask:
+                        break
+                if mask:
+                    counts.append(mask)
+
+            # Each q ends at one version. Summing the independent maxima
+            # overestimates what can be served, even with free upgrades.
+            # A shortfall for any prefix rules out the whole assignment.
+            if demand > sum(map(len, layers.values())):
+                return True
+    return False
+
+
 def find_set(graph, current, domains, root, targets, remaining, paid, order):
     """Return a compatible extension, remaining domains and a slot lower bound."""
     targets &= domains.get(root, 0)
@@ -420,6 +466,9 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
                     break
             else:
                 return witness
+
+        if len(pending) > 1 and _capacity_shortfall(graph, current, options, pending):
+            return None
 
         groups = _components(graph, options, pending) if len(pending) > 1 else []
         if len(groups) > 1:
