@@ -394,6 +394,14 @@ class State:
             self.rewrites.append((what, seq, since, key))
             if what == "scan":
                 self.late_scans.setdefault(key, []).append((seq, since))
+            # Work out now, once, the timelines that reading the past before
+            # and after this change would need, instead of at the first read.
+            if what == "scan":
+                self.derive(key, seq)
+                self.derive(key, seq + 1)
+            else:
+                for deployment_id in self.late_scans:
+                    self.derive(deployment_id, seq)
         elif kind == "x":
             _, deployment_id, advisory_id, opened, closed = row
             closed_here = self._closed.setdefault(deployment_id, {})
@@ -403,7 +411,7 @@ class State:
             self._mask_days.setdefault(deployment_id, []).append(day)
             self._masks.setdefault(deployment_id, []).append(int(bits, 16))
         else:
-            _, day, count, exploited, weight, groups = row
+            _, day, count, exploited, weight, groups, *held = row
             self._total_days.append(day)
             self._day_totals.append((
                 count,
@@ -412,6 +420,7 @@ class State:
                 [group[0] for group in groups],
                 list(accumulate(group[1] for group in groups)),
                 list(accumulate(group[2] for group in groups)),
+                held[0] if held else [],
             ))
 
     @classmethod
@@ -473,11 +482,13 @@ class State:
         self.day = max(self.day, day)
 
     def _group_of(self, deployment_id):
-        """(open, exploited, weight, {fix_by: [count, weight]}) of the present,
-        at criticality 1 and before any overdue factor.
+        """(open, exploited, weight, {fix_by: [count, weight]}, held) of the
+        present, at criticality 1 and before any overdue factor.
 
         An exposure accepted today counts as open, and as exploited if it is,
-        but weighs nothing and cannot fall overdue.
+        but weighs nothing and cannot fall overdue. It is not in the weight or
+        the groups, but in `held`: {(until, fix_by): [count, weight]}, since
+        once the acceptance has run out it weighs what it would have.
         """
         if self._groups_day != self.day:
             self._groups.clear()
@@ -487,6 +498,7 @@ class State:
             open_ = self.exposures[deployment_id]
             exploited = weights = 0
             by_fix = {}
+            held = {}
             for advisory_id, opened in open_.items():
                 advisory = self.advisories[advisory_id]
                 severity = advisory["severity"]
@@ -494,17 +506,21 @@ class State:
                 if advisory["exploited_day"] is not None:
                     exploited += 1
                     weight *= 10
-                if self._accepted_until(deployment_id, advisory_id, self.day) is not None:
-                    continue
-                weights += weight
                 fix_by = opened + fix_days(severity)
-                group = by_fix.get(fix_by)
+                until = self._accepted_until(deployment_id, advisory_id, self.day)
+                groups = by_fix if until is None else held
+                key = fix_by if until is None else (until, fix_by)
+                if until is None:
+                    weights += weight
+                group = groups.get(key)
                 if group is None:
-                    by_fix[fix_by] = [1, weight]
+                    groups[key] = [1, weight]
                 else:
                     group[0] += 1
                     group[1] += weight
-            cached = self._groups[deployment_id] = (len(open_), exploited, weights, by_fix)
+            cached = self._groups[deployment_id] = (
+                len(open_), exploited, weights, by_fix, held
+            )
         return cached
 
     def _close_day(self):
@@ -520,21 +536,24 @@ class State:
 
         total = exploited = weight = 0
         merged = {}
+        held_merged = {}
         for deployment_id in self.exposures:
-            count, known_count, weights, by_fix = self._group_of(deployment_id)
+            count, known_count, weights, by_fix, held = self._group_of(deployment_id)
             criticality = self.deployments[deployment_id]["criticality"]
             total += count
             exploited += known_count
             weight += weights * criticality
-            for fix_by, (number, part) in by_fix.items():
-                group = merged.get(fix_by)
-                if group is None:
-                    merged[fix_by] = [number, part * criticality]
-                else:
-                    group[0] += number
-                    group[1] += part * criticality
+            for target, found in ((merged, by_fix), (held_merged, held)):
+                for key, (number, part) in found.items():
+                    group = target.get(key)
+                    if group is None:
+                        target[key] = [number, part * criticality]
+                    else:
+                        group[0] += number
+                        group[1] += part * criticality
         groups = [[fix_by, *merged[fix_by]] for fix_by in sorted(merged)]
-        self._add_history(["s", self.day, total, exploited, weight, groups])
+        held_rows = [[until, fix_by, *held_merged[until, fix_by]] for until, fix_by in sorted(held_merged)]
+        self._add_history(["s", self.day, total, exploited, weight, groups, held_rows])
 
     def _exposures_changed(self, deployment_id):
         self._groups.pop(deployment_id, None)
@@ -991,8 +1010,16 @@ class State:
         if cached is None:
             kind, seq, since, key = self.rewrites[index]
             if kind == "scan":
-                before = self._summarize(key, self.open_map(key, day, seq), day, seq)
-                after = self._summarize(key, self.open_map(key, day, seq + 1), day, seq + 1)
+                # Only what this scan changed: the rest is in both sums.
+                old = self.open_map(key, day, seq)
+                new = self.open_map(key, day, seq + 1)
+                differ = [a for a in old.keys() | new.keys() if old.get(a) != new.get(a)]
+                before = self._summarize(
+                    key, {a: old[a] for a in differ if a in old}, day, seq
+                )
+                after = self._summarize(
+                    key, {a: new[a] for a in differ if a in new}, day, seq + 1
+                )
                 cached = tuple(a - b for a, b in zip(after, before))
             else:
                 severity = self._severity_at(key, day)
@@ -1018,13 +1045,19 @@ class State:
         """The row of the last day closed at or before `day`, with what has
         reached back into it since, among the requests accepted before c."""
         c = self._norm(c)
-        total, exploited, weight, fix_bys, counts, weights = self._day_totals[
+        total, exploited, weight, fix_bys, counts, weights, held = self._day_totals[
             bisect_right(self._total_days, day) - 1
         ]
         late = bisect_left(fix_bys, day)  # how many of these days have passed
         overdue = counts[late - 1] if late else 0
         # An overdue exposure weighs five times as much: four times extra.
         risk = weight + (4 * weights[late - 1] if late else 0)
+        for until, fix_by, number, part in held:
+            if until < day:  # the acceptance has run out since the row
+                risk += part
+                if fix_by < day:
+                    overdue += number
+                    risk += 4 * part
         closed_by = self.cutoff(day)
         for index, (_, seq, since, _) in enumerate(self.rewrites):
             if since <= day and closed_by <= seq < c:
@@ -1154,7 +1187,7 @@ class State:
         total = overdue = exploited = risk = 0
         day = self.day
         for deployment_id in self.exposures:
-            count, known, weights, by_fix = self._group_of(deployment_id)
+            count, known, weights, by_fix, _ = self._group_of(deployment_id)
             criticality = self.deployments[deployment_id]["criticality"]
             total += count
             exploited += known
