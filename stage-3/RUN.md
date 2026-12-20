@@ -1,6 +1,6 @@
-# Exposure · Stage 2
+# Exposure · Stage 3
 
-From the `stage-2/` directory with Docker running, build the image and start the HTTP service in the foreground.
+From the `stage-3/` directory with Docker running, build the image and start the HTTP service in the foreground.
 
 ```sh
 docker build -t exposure . && docker run -e PORT=8080 -p 8080:8080 exposure
@@ -24,13 +24,23 @@ Choose a star in **Galaxy** to discuss its exposure in the **Control Room**. The
 
 The browser reads only the same-origin `/summary` and `/exposures` APIs. It uses the token in the Authorization header and does not save it in browser storage. The page itself and its local artwork need no token.
 
+## Reading earlier days
+
+Use the ops token with `GET /summary?as_of=7`, `GET /exposures?as_of=7` or `GET /deployments/{deployment_id}?as_of=7` to inspect the end of day 7. Choose a day no later than the highest accepted day. After importing a stage 2 export, the earliest available day is the day recorded at export. Omit `as_of` for the current state, as the dashboard does.
+
+An exposure’s `via` list names the top-level packages that reach its package through installed dependencies. A cycle with no incoming path from a top-level package has an empty list.
+
 ## Planning behavior
 
 A plan recommends upgrades. Only a scan changes the installed versions. For each eligible deployment and package, the planner compares newer releases that close at least one open exposure. It counts the risk of advisories each release would introduce or leave open, including overdue penalties on continuing exposures.
 
 Frozen deployments are excluded through the final day of each freeze. Scans can report a yanked version, but only newer releases that have not been yanked qualify as targets.
 
-Each installation nominates its best fixing target, favoring newer releases on a tie. The estimate covers today through the day before the next regular maintenance window, assuming current criticality and exploit flags persist. Upgrades to the same target of the same wren, heron or crane package share one slot. Each plain upgrade uses a separate slot. The planner ranks slots by total estimated loss avoided. If slots remain, even a fix with zero or negative net benefit qualifies under rule 4.
+The planner estimates loss until the next regular maintenance window, assuming current criticality and exploit flags persist. It pools potential savings across deployments for each target of a wren, heron or crane package. Upgrades to that target share one slot. Each plain upgrade uses a separate slot.
+
+For each proposed fix, the solver checks both the upgraded releases’ requirements and the constraints their clients place on them. It adds companion upgrades on the same deployment when needed, trying alternate versions if a dependency or the slot budget rules out a choice. Unrelated requirements between unchanged packages do not block the fix. A plan preserves all upgrades it has already selected.
+
+Risk ranking is a heuristic. A group of upgrades with zero or negative estimated benefit is deferred until the profitable choices have been considered. While capacity remains, the planner also considers those deferred fixes to meet rule 4.
 
 ## Artwork and reference materials
 

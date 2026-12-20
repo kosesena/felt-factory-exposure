@@ -4,6 +4,8 @@ from bisect import bisect_left
 from collections import defaultdict
 from itertools import accumulate
 
+from .solver import Graph, find_set, indices
+
 
 def _spans(versions, ranges):
     """Union the half-open ranges in release-index space, counting overlaps once."""
@@ -48,55 +50,42 @@ def _index(day, versions, published):
     return list(accumulate(changes[:-1])), masks, details
 
 
-def _best_target(current, horizon, open_items, available, costs, masks, details):
-    """Minimize remaining loss up to (but excluding) the next window.
-
-    Hold known exploit flags constant. A newly opened exposure cannot be
-    overdue in these seven days. A continuing one retains its original
-    deadline, so only those deadlines need deployment-specific corrections.
-    """
+def _savings(items, index, installed, targets, horizon, criticality):
+    """Loss avoided until the next regular window, holding exploit flags fixed."""
+    costs, masks, details = index
+    before = costs[installed] * horizon
     penalties = None
-    before = costs[current] * horizon
-    # If the newest release is clean, every overdue penalty disappears.
-    clean = available[-1] and not masks[-1]
-    for aid, days_left in open_items:
-        late_days = horizon - max(0, days_left)
-        if late_days <= 0:
+    # Only continuing exposures can be overdue in a seven-day horizon.
+    # Newly opened ones cannot cross their first deadline that soon.
+    for aid, days_left in items:
+        late = horizon - max(0, days_left)
+        if late <= 0:
             continue
         weight, spans = details[aid]
-        extra = 4 * weight * late_days
+        extra = 4 * weight * late
         before += extra
-        if clean:
-            continue
         if penalties is None:
             penalties = [0] * (len(costs) + 1)
         for lo, hi in spans:
             penalties[lo] += extra
             penalties[hi] -= extra
+    if penalties is not None:
+        penalties = list(accumulate(penalties))
 
-    if clean:
-        return before, len(costs) - 1
-
-    # Sweep the difference array backwards. A candidate must drop at
-    # least one open advisory, even if it also introduces another one.
-    best = None
-    penalty = 0
-    for target in range(len(costs) - 1, current, -1):
-        if penalties is not None:
-            penalty -= penalties[target + 1]
-        if available[target] and masks[current] & ~masks[target]:
-            after = costs[target] * horizon + penalty
-            if best is None or after < best[0]:
-                best = after, target
-                if after == 0:
-                    break
-    if best is None:
-        return None
-    return before - best[0], best[1]
+    fixes = 0
+    closing = []
+    benefits = {}
+    old = masks[installed]
+    for i in indices(targets):
+        after = costs[i] * horizon + (penalties[i] if penalties else 0)
+        benefits[i] = (before - after) * criticality
+        if old & ~masks[i]:
+            fixes |= 1 << i
+            closing.append(i)
+    return fixes, closing, benefits
 
 
 def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
-    """Return at most one fixing upgrade per eligible deployment and package."""
     if not slots or not exposures:
         return []
 
@@ -109,96 +98,145 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
         ):
             horizons[did] = min((w - weekday) % 7 or 7 for w in windows)
 
-    grouped = defaultdict(lambda: defaultdict(list))
+    opened = defaultdict(lambda: defaultdict(list))
     for exposure in exposures:
         did = exposure["deployment_id"]
         if did in horizons:
             aid = exposure["advisory_id"]
-            package = advisories[aid]["package"]
-            # fix_by itself still has ordinary weight.
-            grouped[package][did].append((aid, exposure["fix_by"] + 1 - day))
+            p = advisories[aid]["package"]
+            opened[did][p].append((aid, exposure["fix_by"] + 1 - day))
+    if not opened:
+        return []
 
     published = defaultdict(list)
     for aid, advisory in advisories.items():
         published[advisory["package"]].append((aid, advisory))
+    versions = {p: [r[0] for r in history] for p, history in releases.items()}
+    risk = {p: _index(day, keys, published[p]) for p, keys in versions.items()}
+    graph = Graph(day, releases, versions, {p: r[1] for p, r in risk.items()})
+    current, domains, gains = {}, {}, {}
+    pooled = {p: [0] * len(keys) for p, keys in versions.items() if p[0] != "plain"}
+    candidates = []
+    repeated = {}
 
-    # Each installation nominates one target. Keep the release index for
-    # a second pass over installations whose preferred slot loses out.
-    groups = defaultdict(list)
-    shared = {}
-    for package, affected in grouped.items():
-        # A scan can report a yanked version. Keep its position in the
-        # advisory index even though it must never be chosen as a target.
-        versions = []
-        available = []
-        for version, released, yanked in releases.get(package, ()):
-            if released <= day:
-                versions.append(version)
-                available.append(not yanked)
-        if len(versions) < 2:
-            continue
-        index = _index(day, versions, published[package])
-        if package[0] != "plain":
-            shared[package] = versions, index
-        for did, items in affected.items():
-            deployment = deployments[did]
-            current = bisect_left(versions, deployment["packages"][package])
-            if current >= len(versions) - 1:
+    # Score every distinct fixing target, including the second choices
+    # of deployments that could share one slot. The solver checks actual
+    # feasibility, including the cost of the required companion upgrades.
+    for did, packages in opened.items():
+        deployment = deployments[did]
+        old, options = graph.domains(deployment["packages"])
+        current[did], domains[did] = old, options
+        for p, items in packages.items():
+            targets = options[p] ^ old[p]
+            if not targets:
                 continue
-            result = _best_target(current, horizons[did], items, available, *index)
-            if result is not None:
-                benefit, target = result
-                owner = did if package[0] == "plain" else None
-                groups[package, target, owner].append(
-                    (did, benefit * deployment["criticality"], versions[target])
+            horizon = horizons[did]
+            criticality = deployment["criticality"]
+            # A large version history may be identical across the fleet.
+            # Only deadlines crossed in this window affect the score.
+            cache_key = (p, old[p], targets, horizon, criticality, tuple(
+                (aid, max(0, left)) for aid, left in items if left < horizon
+            ))
+            if cache_key not in repeated:
+                repeated[cache_key] = _savings(
+                    items, risk[p], old[p].bit_length() - 1, targets,
+                    horizon, criticality
                 )
-
-    # With spare slots, rule 4 requires every eligible installation that
-    # can close an exposure, even when its best upgrade increases risk.
-    full = len(groups) >= slots
-    choices = []
-    for (package, target, _), members in groups.items():
-        members.sort()
-        if full:
-            # Preserve at least one upgrade per slot. If all would increase
-            # loss, keep just the least costly one (lowest id on ties).
-            members = [m for m in members if m[1] >= 0] or [
-                max(members, key=lambda m: m[1])
-            ]
-        total = sum(benefit for _, benefit, _ in members)
-        choices.append((-total, members[0][0], package, target, members))
-    choices.sort()
-    upgrades = [
-        (did, package, version)
-        for _, _, package, _, members in choices[:slots]
-        for did, _, version in members
-    ]
-    if len(choices) <= slots:
-        return upgrades
-
-    # A deployment that preferred another slot can still benefit from
-    # one of the selected releases at no extra cost. Reuse the same loss
-    # calculation, restricting the search to those exact targets. Only
-    # losing groups with a positive best benefit can add positive savings.
-    selected = defaultdict(set)
-    for _, _, package, target, _ in choices[:slots]:
-        if package in shared:
-            selected[package].add(target)
-    allowed = {
-        package: [i in targets for i in range(len(shared[package][0]))]
-        for package, targets in selected.items()
-    }
-    for _, _, package, _, members in choices[slots:]:
-        if package not in allowed:
-            continue
-        versions, index = shared[package]
-        for did, benefit, _ in members:
-            if benefit <= 0:
+            fixes, closing, benefit = repeated[cache_key]
+            gains[did, p] = benefit
+            if not fixes:
                 continue
-            current = bisect_left(versions, deployments[did]["packages"][package])
-            alternative = _best_target(
-                current, horizons[did], grouped[package][did], allowed[package], *index
-            )
-            if alternative is not None and alternative[0] > 0:
-                upgrades.append((did, package, versions[alternative[1]]))
+            if p in pooled:
+                totals = pooled[p]
+                for i in closing:
+                    if benefit[i] > 0:
+                        totals[i] += benefit[i]
+            candidates.append((did, p, fixes, closing))
+
+    preferred = {}
+
+    def priority(item):
+        did, p, _, closing = item
+        benefit = gains[did, p]
+        # Closing indices are newest first, so equal scores prefer newer.
+        best = max(closing, key=benefit.__getitem__)
+        score = benefit[best]
+        if p in pooled and score > 0:
+            totals = pooled[p]
+            best = max((i for i in closing if benefit[i] > 0),
+                       key=lambda i: (totals[i], benefit[i]))
+            score = totals[best]
+        preferred[did, p] = best
+        return -score, -benefit[best], did, p
+
+    paid = {}
+    remaining = slots
+    upgrades = []
+
+    def attempt(did, root, fixes, mandatory):
+        nonlocal remaining
+        if root not in domains[did]:
+            return False
+        scale = horizons[did] * deployments[did]["criticality"]
+
+        def gain(p, i):
+            benefits = gains.get((did, p))
+            # A companion package with no current exposure may acquire one.
+            return benefits[i] if benefits is not None else -scale * risk[p][0][i]
+
+        def order(p, bits, free):
+            if not bits & (bits - 1):
+                yield bits.bit_length() - 1
+                return
+
+            def rank(i):
+                own = gain(p, i)
+                shared = pooled[p][i] if p in pooled and own > 0 else own
+                already_paid = bool(free & (1 << i))
+                return (already_paid and (own > 0 or p != root), shared, own, i)
+
+            # Try profitable paid targets and the precomputed favourite
+            # before sorting the remaining alternatives.
+            if p == root:
+                for i in sorted(indices(bits & free), key=rank, reverse=True):
+                    if gain(p, i) > 0:
+                        yield i
+                        bits ^= 1 << i
+                first = preferred[did, p]
+                if bits & (1 << first):
+                    yield first
+                    bits ^= 1 << first
+            yield from sorted(indices(bits), key=rank, reverse=True)
+
+        result = find_set(graph, current[did], domains[did], root, fixes,
+                          remaining, paid, order)
+        if result is None:
+            return False
+        assignments, rest = result
+        if not mandatory and sum(gain(p, i) for p, i in assignments.items()) <= 0:
+            return True
+
+        domains[did] = rest
+        for p, i in sorted(assignments.items()):
+            bit = 1 << i
+            if not paid.get(p, 0) & bit:
+                remaining -= 1
+            if p[0] != "plain":
+                paid[p] = paid.get(p, 0) | bit
+            upgrades.append((did, p, versions[p][i]))
+        return False
+
+    # A failed feasibility search cannot become feasible later. A later
+    # extension plus the intervening upgrades of that same deployment would
+    # have been a valid set now, within today's remaining slot budget.
+    # Revisit deferred sets whose total benefit was zero or negative.
+    deferred = []
+    for did, p, fixes, _ in sorted(candidates, key=priority):
+        candidate = did, p, fixes
+        if attempt(*candidate, mandatory=False):
+            deferred.append(candidate)
+    for candidate in deferred:
+        if not remaining:
+            break
+        attempt(*candidate, mandatory=True)
     return upgrades
