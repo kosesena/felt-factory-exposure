@@ -219,6 +219,8 @@ class State:
         # Caches.
         self._records = {}     # a deployment's record on a past day
         self._derived = {}     # (deployment, seq) -> its exposures worked out
+        self._pairs = {}       # (deployment, advisory, seq) -> its runs of exposure
+        self._diffs = {}       # a scan that reaches back -> the runs it changed
         self._deltas = {}      # (rewrite, day) -> what it changed in a summary
         self._groups = {}      # deployment id -> see _group_of
         self._groups_day = 0
@@ -394,14 +396,6 @@ class State:
             self.rewrites.append((what, seq, since, key))
             if what == "scan":
                 self.late_scans.setdefault(key, []).append((seq, since))
-            # Work out now, once, the timelines that reading the past before
-            # and after this change would need, instead of at the first read.
-            if what == "scan":
-                self.derive(key, seq)
-                self.derive(key, seq + 1)
-            else:
-                for deployment_id in self.late_scans:
-                    self.derive(deployment_id, seq)
         elif kind == "x":
             _, deployment_id, advisory_id, opened, closed = row
             closed_here = self._closed.setdefault(deployment_id, {})
@@ -716,18 +710,21 @@ class State:
                 if advisory_id not in after and day > opened:
                     self._add_history(["x", deployment_id, advisory_id, opened, day])
         else:
-            # It changes the past, so work the deployment out again. What was
-            # open before the scan's day stays as it was.
-            runs = self.derive(deployment_id)
-            after = {
-                advisory_id: run[0]
-                for advisory_id, found in runs.items()
-                for run in found
-                if run[1] is None
-            }
-            for advisory_id, opened in before.items():
-                if after.get(advisory_id) != opened and opened < day:
-                    self._add_history(["x", deployment_id, advisory_id, opened, day])
+            # It changes the past, but only for a package whose version it
+            # reports differently from the scan before it in order: work out
+            # again just the advisories of those. What was open before the
+            # scan's day stays as it was.
+            after = dict(before)
+            for advisory_id in self._reached(deployment_id, self.seq):
+                runs = self._pair_runs(deployment_id, advisory_id, None)
+                now = next((run[0] for run in runs if run[1] is None), None)
+                if now is None:
+                    after.pop(advisory_id, None)
+                else:
+                    after[advisory_id] = now
+                was = before.get(advisory_id)
+                if was is not None and now != was and was < day:
+                    self._add_history(["x", deployment_id, advisory_id, was, day])
             self._add_history(["R", "scan", self.seq, day, deployment_id])
         self.exposures[deployment_id] = after
         self._exposures_changed(deployment_id)
@@ -837,6 +834,64 @@ class State:
             runs.append([start, None])
         return runs
 
+    def _seed(self, deployment_id, advisory_id, runs):
+        """An import knew when exposures opened before it kept any scans."""
+        opened = self.seeds.get(deployment_id, {}).get(advisory_id)
+        if opened is not None:
+            for run in runs:
+                if run[0] <= self.base_day and (run[1] is None or run[1] > self.base_day):
+                    run[0] = min(run[0], opened)
+
+    def _pair_runs(self, deployment_id, advisory_id, c=None):
+        """The runs of one deployment and advisory, as known before c."""
+        c = self._norm(c)
+        key = (deployment_id, advisory_id, c)
+        runs = self._pairs.get(key)
+        if runs is None:
+            scans = [e for e in self.scan_log.get(deployment_id, ()) if e[1] < c]
+            defs = [d for d in self.defs.get(advisory_id, ()) if d[1] < c]
+            package = self.advisories[advisory_id]["package"]
+            runs = self._runs(scans, defs, package) if defs else []
+            self._seed(deployment_id, advisory_id, runs)
+            if len(self._pairs) >= 200000:
+                self._pairs.clear()
+            self._pairs[key] = runs
+        return runs
+
+    def _reached(self, deployment_id, seq):
+        """The advisories a scan that reaches back can change: those of the
+        packages it reports differently from the scan before it in order,
+        among the requests accepted before seq + 1."""
+        log = self.scan_log[deployment_id]
+        position = next(i for i, e in enumerate(log) if e[1] == seq)
+        mine = self._scan_packages(log[position])
+        previous = {}
+        for entry in reversed(log[:position]):
+            if entry[1] < seq:
+                previous = self._scan_packages(entry)
+                break
+        changed = []
+        for package in mine.keys() | previous.keys():
+            a, b = mine.get(package), previous.get(package)
+            if (None if a is None else a[0]) != (None if b is None else b[0]):
+                changed.extend(self.by_package.get(package, ()))
+        return changed
+
+    def _diff(self, index):
+        """advisory -> (runs before, runs after) for what a scan that reaches
+        back changed. Worked out when first needed."""
+        diff = self._diffs.get(index)
+        if diff is None:
+            _, seq, _, deployment_id = self.rewrites[index]
+            diff = {}
+            for advisory_id in self._reached(deployment_id, seq):
+                before = self._pair_runs(deployment_id, advisory_id, seq)
+                after = self._pair_runs(deployment_id, advisory_id, seq + 1)
+                if before != after:
+                    diff[advisory_id] = (before, after)
+            self._diffs[index] = diff
+        return diff
+
     def derive(self, deployment_id, c=None):
         """advisory -> its runs of exposure, from the requests accepted before c."""
         c = self._norm(c)
@@ -855,11 +910,8 @@ class State:
                     runs = self._runs(scans, defs, package)
                     if runs:
                         result[advisory_id] = runs
-        for advisory_id, opened in self.seeds.get(deployment_id, {}).items():
-            # An import knew when exposures opened before it kept any scans.
-            for run in result.get(advisory_id, ()):
-                if run[0] <= self.base_day and (run[1] is None or run[1] > self.base_day):
-                    run[0] = min(run[0], opened)
+        for advisory_id, runs in result.items():
+            self._seed(deployment_id, advisory_id, runs)
         if len(self._derived) >= _CACHED:
             self._derived.clear()
         self._derived[(deployment_id, c)] = result
@@ -922,7 +974,7 @@ class State:
 
     def open_run_at(self, deployment_id, advisory_id, day, c=None):
         if self._special(deployment_id, day):
-            return self._open_in(self.derive(deployment_id, c).get(advisory_id, ()), day)
+            return self._open_in(self._pair_runs(deployment_id, advisory_id, c), day)
         return self.open_at(deployment_id, advisory_id, day)
 
     def ids_at(self, deployment_id, day, c=None, ecosystem=None):
@@ -1011,15 +1063,16 @@ class State:
             kind, seq, since, key = self.rewrites[index]
             if kind == "scan":
                 # Only what this scan changed: the rest is in both sums.
-                old = self.open_map(key, day, seq)
-                new = self.open_map(key, day, seq + 1)
-                differ = [a for a in old.keys() | new.keys() if old.get(a) != new.get(a)]
-                before = self._summarize(
-                    key, {a: old[a] for a in differ if a in old}, day, seq
-                )
-                after = self._summarize(
-                    key, {a: new[a] for a in differ if a in new}, day, seq + 1
-                )
+                old, new = {}, {}
+                for advisory_id, (runs_before, runs_after) in self._diff(index).items():
+                    opened = self._open_in(runs_before, day)
+                    if opened is not None:
+                        old[advisory_id] = opened
+                    opened = self._open_in(runs_after, day)
+                    if opened is not None:
+                        new[advisory_id] = opened
+                before = self._summarize(key, old, day, seq)
+                after = self._summarize(key, new, day, seq + 1)
                 cached = tuple(a - b for a, b in zip(after, before))
             else:
                 severity = self._severity_at(key, day)
