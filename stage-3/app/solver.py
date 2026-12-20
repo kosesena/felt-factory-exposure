@@ -162,12 +162,46 @@ def _restrict(graph, options, p, i):
     return True
 
 
+def _direct_fit(graph, current, domains, root, targets, remaining, paid):
+    """Necessary slot bound, without copying or propagating the deployment.
+
+    Each link combines both directions of one package pair. A direct
+    neighbour needs a distinct additional slot only if neither its scan
+    nor any paid target in its remaining domain can satisfy the link.
+    Assigned neighbours have already restricted the root's domain.
+    """
+    free = paid.get(root, 0)
+    for i in indices(targets):
+        spare = remaining - (0 if free & (1 << i) else 1)
+        if spare < 0:
+            continue
+        for q, allowed in graph.links[root][i].items():
+            if q not in domains:
+                continue
+            compatible = domains[q] & allowed
+            if not compatible:
+                break
+            if not compatible & (current[q] | paid.get(q, 0)):
+                spare -= 1
+                if spare < 0:
+                    break
+        else:
+            return True
+    return False
+
+
 def find_set(graph, current, domains, root, targets, remaining, paid, order):
     """Find a compatible extension without mutating the accepted plan."""
     targets &= domains.get(root, 0)
     if not remaining:
         targets &= paid.get(root, 0)
     if not targets:
+        return None
+    # Reject only if every fixing version fails. Leave target ordering,
+    # scoring and the full search unchanged for any surviving request.
+    if remaining < len(domains) and not _direct_fit(
+        graph, current, domains, root, targets, remaining, paid
+    ):
         return None
 
     def cost(p, i):
