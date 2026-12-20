@@ -122,9 +122,10 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
     for aid, advisory in advisories.items():
         published[advisory["package"]].append((aid, advisory))
 
-    # One group per slot. Each deployment nominates its best fixing target
-    # once per package, so no two slots compete for the same installation.
+    # Each installation nominates one target. Keep the release index for
+    # a second pass over installations whose preferred slot loses out.
     groups = defaultdict(list)
+    shared = {}
     for package, affected in grouped.items():
         # A scan can report a yanked version. Keep its position in the
         # advisory index even though it must never be chosen as a target.
@@ -137,6 +138,8 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
         if len(versions) < 2:
             continue
         index = _index(day, versions, published[package])
+        if package[0] != "plain":
+            shared[package] = versions, index
         for did, items in affected.items():
             deployment = deployments[did]
             current = bisect_left(versions, deployment["packages"][package])
@@ -150,16 +153,52 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
                     (did, benefit * deployment["criticality"], versions[target])
                 )
 
-    # Rank the aggregate loss avoided by a slot. Include nonpositive
-    # candidates to satisfy rule 4 even if no profitable fixes remain.
+    # With spare slots, rule 4 requires every eligible installation that
+    # can close an exposure, even when its best upgrade increases risk.
+    full = len(groups) >= slots
     choices = []
     for (package, target, _), members in groups.items():
         members.sort()
+        if full:
+            # Preserve at least one upgrade per slot. If all would increase
+            # loss, keep just the least costly one (lowest id on ties).
+            members = [m for m in members if m[1] >= 0] or [
+                max(members, key=lambda m: m[1])
+            ]
         total = sum(benefit for _, benefit, _ in members)
         choices.append((-total, members[0][0], package, target, members))
     choices.sort()
-    return [
+    upgrades = [
         (did, package, version)
         for _, _, package, _, members in choices[:slots]
         for did, _, version in members
     ]
+    if len(choices) <= slots:
+        return upgrades
+
+    # A deployment that preferred another slot can still benefit from
+    # one of the selected releases at no extra cost. Reuse the same loss
+    # calculation, restricting the search to those exact targets. Only
+    # losing groups with a positive best benefit can add positive savings.
+    selected = defaultdict(set)
+    for _, _, package, target, _ in choices[:slots]:
+        if package in shared:
+            selected[package].add(target)
+    allowed = {
+        package: [i in targets for i in range(len(shared[package][0]))]
+        for package, targets in selected.items()
+    }
+    for _, _, package, _, members in choices[slots:]:
+        if package not in allowed:
+            continue
+        versions, index = shared[package]
+        for did, benefit, _ in members:
+            if benefit <= 0:
+                continue
+            current = bisect_left(versions, deployments[did]["packages"][package])
+            alternative = _best_target(
+                current, horizons[did], grouped[package][did], allowed[package], *index
+            )
+            if alternative is not None and alternative[0] > 0:
+                upgrades.append((did, package, versions[alternative[1]]))
+    return upgrades
