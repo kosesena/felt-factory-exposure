@@ -272,28 +272,38 @@ def _token(state, subject, body):
 
 
 def _plan(state, subject, body):
-    day, slots = body["day"], body["slots"]
-    if day in state.plans:
+    """Only whether the plan can be accepted; Service searches it afterwards."""
+    if body["day"] in state.plans or body["day"] in state.pending:
         raise _conflict("already_planned")
-    upgrades = [
-        {
-            "deployment_id": deployment_id,
-            "ecosystem": package[0],
-            "package": package[1],
-            "version": state.release_text(package, key),
-        }
-        for deployment_id, package, key in plan_upgrades(day, slots, *state.planner_inputs())
-    ]
-    event = {"type": "plan", "day": day, "slots": slots, "upgrades": upgrades}
-    return 201, event, lambda: {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
+    return 201, None, None
+
+
+class _Flight:
+    """A plan being searched; retries of its key wait for `result`."""
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.result = None
 
 
 class Service:
+    """A plan can take long to search, so it is searched without the lock.
+
+    It takes effect when accepted: under the lock the request is checked, the
+    planner's inputs are copied and the acceptance is stored, so the day counts
+    as planned and as the highest day at once. Every later request is answered
+    as coming after the plan, which changes nothing they could read besides
+    that. The response follows when the search ends. After a kill, an import or
+    a failed search, the plan is searched again from the state it was accepted
+    in.
+    """
+
     def __init__(self, store):
         self.store = store
         self.lock = threading.Lock()
         self.export_lock = threading.Lock()  # one build at a time; taken first
         self.next_build = 0.0
+        self.flights = {}  # (caller, key) -> _Flight
         # (method, path pattern, roles, kind of id in the path, handler)
         self.routes = [
             ("POST", ("tokens",), ("ops",), None, (_token_body, _token)),
@@ -314,6 +324,7 @@ class Service:
             ("POST", ("plans",), ("ops",), None, (_plan_body, _plan)),
             ("GET", ("summary",), ("ops",), None, self._get_summary),
         ]
+        self.resume_pending()
 
     def handle(self, method, target, authorization, key, raw):
         """Return (status, response bytes)."""
@@ -332,6 +343,7 @@ class Service:
             state = State.from_reset(parse_json(raw))
             with self.lock:
                 self.store.replace(state, [])
+                self.flights.clear()  # their plans belong to the old state
             return 204, b""
         if method == "GET" and parts == ("_test", "export"):
             return 200, self._export()
@@ -339,6 +351,8 @@ class Service:
             document = parse_json(raw)
             with self.lock:
                 self.store.import_document(document)
+                self.flights.clear()
+            self.resume_pending()
             return 204, b""
 
         for route_method, pattern, roles, id_kind, handler in self.routes:
@@ -358,7 +372,9 @@ class Service:
             path_id = parts[1] if id_kind else None
             if method == "GET":
                 return 200, dumps(handler(caller, path_id, query)).encode("ascii")
-            return self._post(caller, parts, id_kind, path_id, handler, key, raw)
+            outcome = self._post(caller, parts, id_kind, path_id, handler, key, raw)
+        # A plan's search, or the wait for one, happens without the lock.
+        return outcome() if callable(outcome) else outcome
 
     def _export(self):
         arrived = self.store.builds  # before any waiting
@@ -416,6 +432,15 @@ class Service:
                 raise _conflict("idempotency_key_reuse")
             return status, response.encode("ascii")
 
+        for record in state.pending.values():
+            if (record["caller"], record["key"]) == (caller, key):
+                if missing:
+                    raise missing
+                if (record["route"], record["digest"]) != (route, digest):
+                    raise _conflict("idempotency_key_reuse")
+                flight = self.flights.get((caller, key))
+                return self._resume(record) if flight is None else self._wait(flight)
+
         event = None
         try:
             # An advisory can appear later, so this 404 is kept like any
@@ -428,12 +453,95 @@ class Service:
         except v.ApiError as error:
             status, result = error.status, error.body()
         else:
+            if operate is _plan:
+                return self._accept(caller, key, route, digest, body)
             state.apply(event)
             result = render()
 
         response = dumps(result)
         self.store.append([caller, key, route, digest, status, response], event)
         return status, response.encode("ascii")
+
+    # -- plans ------------------------------------------------------------
+
+    def _accept(self, caller, key, route, digest, body):
+        """Under the lock: make the plan take effect, then hand back its search."""
+        state = self.store.state
+        record = {
+            "type": "accept",
+            "day": body["day"],
+            "slots": body["slots"],
+            "caller": caller,
+            "key": key,
+            "route": route,
+            "digest": digest,
+        }
+        inputs = state.planner_inputs()
+        state.apply({**record, "inputs": state.snapshot_text(False)})
+        self.store.append_accept(record)
+        return self._start(record, state, inputs)
+
+    def _resume(self, record):
+        """Under the lock: search a pending plan from its accepted state."""
+        source = State.from_snapshot(json.loads(record["inputs"]), [])
+        return self._start(record, source, source.planner_inputs())
+
+    def _start(self, record, source, inputs):
+        owner = (record["caller"], record["key"])
+        flight = self.flights[owner] = _Flight()
+        generation = self.store.generation
+        return lambda: self._search(flight, generation, record, source, inputs)
+
+    def _search(self, flight, generation, record, source, inputs):
+        """Without the lock: run the planner, then store its answer."""
+        owner = (record["caller"], record["key"])
+        day, slots = record["day"], record["slots"]
+        try:
+            # `source` may be changing meanwhile, but its releases only grow.
+            upgrades = [
+                {
+                    "deployment_id": deployment_id,
+                    "ecosystem": package[0],
+                    "package": package[1],
+                    "version": source.release_text(package, version),
+                }
+                for deployment_id, package, version in plan_upgrades(day, slots, *inputs)
+            ]
+            response = dumps({"plan": {"day": day, "slots": slots, "upgrades": upgrades}})
+            with self.lock:
+                # Not stored if a reset or import has since replaced the state.
+                if self.store.generation == generation:
+                    event = {"type": "plan", "day": day, "slots": slots, "upgrades": upgrades}
+                    self.store.state.apply(event)
+                    self.store.append(
+                        [*owner, record["route"], record["digest"], 201, response], event
+                    )
+                flight.result = 201, response.encode("ascii")
+        finally:
+            with self.lock:
+                if self.flights.get(owner) is flight:
+                    del self.flights[owner]
+            flight.done.set()
+        return flight.result
+
+    def _wait(self, flight):
+        def wait():
+            flight.done.wait()
+            if flight.result is None:
+                raise RuntimeError("the plan's search failed")
+            return flight.result
+        return wait
+
+    def resume_pending(self):
+        """Search plans left pending by a restart or an import."""
+        with self.lock:
+            searches = [
+                self._resume(record)
+                for record in self.store.state.pending.values()
+                if (record["caller"], record["key"]) not in self.flights
+            ]
+        for search in searches:
+            threading.Thread(target=search, daemon=True).start()
 
     # -- reads ------------------------------------------------------------
 

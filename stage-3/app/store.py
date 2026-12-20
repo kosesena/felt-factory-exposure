@@ -5,6 +5,9 @@ then one line for each completed keyed request, holding its response and the
 change it made. A line is written and synced before the response is sent. A
 line cut short by a kill was never answered and is dropped on load.
 
+A plan first gets a line with no response, when it is accepted, and its line
+with the response once it has been searched. Between the two it is pending.
+
 A reply is [caller, key, path, body digest, status, response text].
 
 An export is compressed, because up to 50 clients may fetch it at once, and
@@ -74,6 +77,7 @@ class Store:
         self.directory = directory
         self.path = os.path.join(directory, "journal.jsonl")
         self.fd = None
+        self.generation = 0     # grows when reset or import replaces the state
         self.version = 0        # grows with every change
         self.builds = 0         # exports captured so far
         self._export = None     # (build number, version, document)
@@ -101,31 +105,42 @@ class Store:
 
     def _load(self):
         good = 0
+        records = []
         with open(self.path, "rb") as journal:
-            for number, raw in enumerate(journal):
+            for raw in journal:
                 if not raw.endswith(b"\n"):
                     break
                 try:
-                    record = json.loads(raw)
+                    records.append(json.loads(raw))
                 except ValueError:
                     break
-                if number == 0:
-                    self._clear(State.from_snapshot(record["s"], record["h"]))
-                else:
-                    self._remember(record["r"], dumps(record["r"]))
-                    if record.get("e") is not None:
-                        self.state.apply(record["e"])
                 good += len(raw)
-        if not good:
+        if not records:
             # The base line is only ever installed by an atomic rename.
             raise RuntimeError("journal has no readable base state")
+        self._clear(State.from_snapshot(records[0]["s"], records[0]["h"]))
+        # A day is planned once, so a plan line settles that day's acceptance.
+        searched = {
+            record["e"]["day"]
+            for record in records[1:]
+            if record.get("e") and record["e"]["type"] == "plan"
+        }
+        for record in records[1:]:
+            if "r" in record:
+                self._remember(record["r"], dumps(record["r"]))
+            event = record.get("e")
+            if event is None:
+                continue
+            if event["type"] == "accept":
+                # Still pending: keep the state it has to be searched in.
+                inputs = "" if event["day"] in searched else self.state.snapshot_text(False)
+                event = {**event, "inputs": inputs}
+            self.state.apply(event)
         os.truncate(self.path, good)
         self._open()
 
-    def append(self, reply, event):
-        """Make a completed request durable. Its event is already applied."""
-        line = dumps(reply)
-        record = '{"r":%s,"e":%s}\n' % (line, dumps(event))
+    def _write(self, record):
+        """Put one line on disk, or leave the state as the disk has it."""
         size = os.fstat(self.fd).st_size
         try:
             _write_all(self.fd, record.encode("ascii"))
@@ -134,7 +149,17 @@ class Store:
             os.ftruncate(self.fd, size)
             self._load()  # forget the change that was not stored
             raise
+
+    def append(self, reply, event):
+        """Make a completed request durable. Its event is already applied."""
+        line = dumps(reply)
+        self._write('{"r":%s,"e":%s}\n' % (line, dumps(event)))
         self._remember(reply, line)
+
+    def append_accept(self, event):
+        """Make an accepted plan durable, before anything can depend on it."""
+        self._write('{"e":%s}\n' % dumps(event))
+        self.version += 1
 
     def replace(self, state, replies):
         """Install a whole new state atomically (reset and import)."""
@@ -156,6 +181,7 @@ class Store:
         self._clear(state)
         for reply, line in zip(replies, lines):
             self._remember(reply, line)
+        self.generation += 1
         self._open()
 
     def shared_export(self, arrived):

@@ -111,6 +111,9 @@ class State:
         self.by_package = {}   # package -> [advisory id]
         self.exposures = {}    # deployment id -> {advisory id: (opened_day, fix_by)}
         self.plans = {}        # day -> (slots, upgrades)
+        # day -> a plan accepted and still being searched. It holds the request
+        # and "inputs", the state it was accepted in, to search it again from.
+        self.pending = {}
         # History, see the module's rows.
         self.history = Stream()
         self._past_days = {}   # deployment -> days of its earlier records
@@ -206,7 +209,7 @@ class State:
         state.order = sorted(state.deployments)
         return state
 
-    def snapshot_text(self):
+    def snapshot_text(self, pending=True):
         """The state as JSON text, which with `history` from_snapshot reads."""
         for deployment_id, d in self.deployments.items():
             if deployment_id not in self._deployment_text:
@@ -233,6 +236,7 @@ class State:
             "current": [[c, t] for c, t in self.current.items()],
             "held": sorted(self.held),
             "advisories": [self.advisory_view(a) for a in self.advisories],
+            "pending": list(self.pending.values()) if pending else [],
         })
         return '%s,"deployments":[%s],"releases":[%s],"exposures":[%s],"plans":[%s]}' % (
             small[:-1],
@@ -318,6 +322,7 @@ class State:
             state.exposures.setdefault(deployment_id, {})[advisory_id] = (opened, fix_by)
         for day, slots, upgrades in data["plans"]:
             state._add_plan(day, slots, upgrades)
+        state.pending = {record["day"]: record for record in data.get("pending", [])}
         for row in history:
             state._add_history(row)
         # The current day is still open: check every set it may have changed,
@@ -523,7 +528,14 @@ class State:
     def _apply_token(self, event):
         self._give_token(event["caller"], event["token"])
 
+    def _apply_accept(self, event):
+        self.pending[event["day"]] = {
+            name: event[name]
+            for name in ("day", "slots", "caller", "key", "route", "digest", "inputs")
+        }
+
     def _apply_plan(self, event):
+        self.pending.pop(event["day"], None)
         self._add_plan(event["day"], event["slots"], event["upgrades"])
 
     # -- the past ---------------------------------------------------------
