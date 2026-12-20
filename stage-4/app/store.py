@@ -26,11 +26,12 @@ import json
 import os
 import zlib
 
-from app.state import State, upgrade_stage1, upgrade_stage2
+from app.state import State, upgrade_stage1, upgrade_stage2, upgrade_stage3
 from app.stream import Stream
 from app import validate as v
 
-FORMAT = "exposure-state-6"
+FORMAT = "exposure-state-7"
+STAGE_3_FORMAT = "exposure-state-6"
 STAGE_2_FORMAT = "exposure-state-4"
 STAGE_1_FORMAT = "exposure-state-3"
 # Fixed so that any instance of this service accepts another's export.
@@ -231,8 +232,8 @@ class Store:
             raise refused
         kind = document["format"]
         state_data, replies_data = document["state"], document["replies"]
-        if kind == FORMAT and "history" in document:
-            signed = (FORMAT, state_data, replies_data, document["history"])
+        if kind in (FORMAT, STAGE_3_FORMAT) and "history" in document:
+            signed = (kind, state_data, replies_data, document["history"])
         elif kind == STAGE_2_FORMAT and "history" not in document:
             signed = (STAGE_2_FORMAT, state_data, replies_data)
         elif kind == STAGE_1_FORMAT and "history" not in document:
@@ -244,11 +245,13 @@ class Store:
         # Signed by this service, so its contents can be trusted.
         data = json.loads(_unpack(state_data))
         history = []
-        if kind == FORMAT:
+        if kind in (FORMAT, STAGE_3_FORMAT):
             history = json.loads(b"[" + _unpack(document["history"]) + b"]")
         else:
             if kind == STAGE_1_FORMAT:
                 data = upgrade_stage1(data)
             data = upgrade_stage2(data)
+        if kind != FORMAT:
+            data, history = upgrade_stage3(data, history)
         replies = json.loads(b"[" + _unpack(replies_data) + b"]")
         self.replace(State.from_snapshot(data, history), replies)

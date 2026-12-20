@@ -21,6 +21,7 @@ from app.versions import ECOSYSTEMS, ecosystem_of, parse
 _LIMIT = re.compile(r"[0-9]{1,9}")
 _DAY = re.compile(r"[0-9]{1,4000}")
 EXPORT_INTERVAL = 0.1  # seconds between export builds, at least
+LATE_SCAN_DAYS = 14    # how many days before the highest a scan may be dated
 
 
 def _reject_constant(name):
@@ -103,19 +104,48 @@ def _advisory_body(body):
     v.matching(body["advisory_id"], v.ID)
     v.matching(body["package"], v.NAME)
     ecosystem = ecosystem_of(body)
-    ranges = v.array(body["ranges"])
-    if not 1 <= len(ranges) <= 10:
-        raise v.invalid("1 to 10 ranges")
-    for item in ranges:
-        _range(item, ecosystem)
+    _ranges(body, ecosystem)
     v.integer(body["severity"], 0, 100)
     v.integer(body["likelihood"], 0, 1000)
     _day(body)
 
 
 def _exploited_body(body):
+    v.fields(body, ("day",), ("since",))
+    day = _day(body)
+    if "since" in body:
+        v.integer(body["since"], 0, day)
+
+
+def _ranges(body, ecosystem):
+    ranges = v.array(body["ranges"])
+    if not 1 <= len(ranges) <= 10:
+        raise v.invalid("1 to 10 ranges")
+    for item in ranges:
+        _range(item, ecosystem)
+
+
+def _amend_body(body, ecosystem="plain"):
+    v.fields(body, ("day",), ("ranges", "severity"))
+    _day(body)
+    if "ranges" not in body and "severity" not in body:
+        raise v.invalid("nothing to amend")
+    if "ranges" in body:
+        _ranges(body, ecosystem)
+    if "severity" in body:
+        v.integer(body["severity"], 0, 100)
+
+
+def _withdraw_body(body):
     v.fields(body, ("day",))
     _day(body)
+
+
+def _acceptance_body(body):
+    v.fields(body, ("deployment_id", "advisory_id", "until", "day"))
+    v.matching(body["deployment_id"], v.ID)
+    v.matching(body["advisory_id"], v.ID)
+    v.integer(body["until"], _day(body))
 
 
 def _scan_body(body):
@@ -221,9 +251,29 @@ def _advisory(state, subject, body):
 
 
 def _exploited(state, advisory_id, body):
-    if state.advisories[advisory_id]["exploited_day"] is not None:
+    advisory = state.advisories[advisory_id]
+    if advisory["withdrawn_day"] is not None:
+        raise _conflict("withdrawn")
+    if advisory["exploited_day"] is not None:
         raise _conflict("already_exploited")
-    event = {"type": "exploited", "advisory_id": advisory_id, "day": body["day"]}
+    since = body.get("since", body["day"])
+    if since < advisory["published_day"]:
+        raise _conflict("before_publication")
+    event = {"type": "exploited", "advisory_id": advisory_id, "day": body["day"], "since": since}
+    return 200, event, lambda: {"advisory": state.advisory_view(advisory_id)}
+
+
+def _amend(state, advisory_id, body):
+    if state.advisories[advisory_id]["withdrawn_day"] is not None:
+        raise _conflict("withdrawn")
+    event = {"type": "amend", "advisory_id": advisory_id, **body}
+    return 200, event, lambda: {"advisory": state.advisory_view(advisory_id)}
+
+
+def _withdraw(state, advisory_id, body):
+    if state.advisories[advisory_id]["withdrawn_day"] is not None:
+        raise _conflict("withdrawn")
+    event = {"type": "withdraw", "advisory_id": advisory_id, "day": body["day"]}
     return 200, event, lambda: {"advisory": state.advisory_view(advisory_id)}
 
 
@@ -256,6 +306,21 @@ def _freeze(state, caller, body):
     event = {"type": "freeze", **body}
     view = {name: body[name] for name in ("deployment_id", "from", "until", "day")}
     return 201, event, lambda: {"freeze": view}
+
+
+def _acceptance(state, caller, body):
+    if not _owns(state, caller, body["deployment_id"]):
+        raise v.not_found()
+    if body["advisory_id"] not in state.exposures.get(body["deployment_id"], ()):
+        raise _conflict("not_exposed")
+    event = {"type": "acceptance", **body}
+    view = {
+        "deployment_id": body["deployment_id"],
+        "advisory_id": body["advisory_id"],
+        "from": body["day"],
+        "until": body["until"],
+    }
+    return 201, event, lambda: {"acceptance": view}
 
 
 def _token(state, subject, body):
@@ -313,6 +378,11 @@ class Service:
             ("GET", ("advisories", None), ("ops",), "advisory", self._get_advisory),
             ("POST", ("advisories", None, "exploited"), ("feed",), "advisory",
              (_exploited_body, _exploited)),
+            ("POST", ("advisories", None, "amendments"), ("feed",), "advisory",
+             (_amend_body, _amend)),
+            ("POST", ("advisories", None, "withdrawal"), ("feed",), "advisory",
+             (_withdraw_body, _withdraw)),
+            ("POST", ("acceptances",), ("team", "ops"), None, (_acceptance_body, _acceptance)),
             ("GET", ("deployments", None), ("team", "ops"), "deployment",
              self._get_deployment),
             ("POST", ("deployments", None, "scans"), ("scanner",), "deployment",
@@ -415,7 +485,10 @@ class Service:
             if key is None or not 1 <= len(key) <= 200:
                 raise v.invalid("Idempotency-Key of 1 to 200 characters required")
             body = parse_json(raw)
-            check_body(body)
+            if check_body is _amend_body and not missing:
+                check_body(body, state.advisories[path_id]["package"][0])
+            else:
+                check_body(body)
         except v.ApiError:
             if missing:
                 raise missing from None
@@ -447,7 +520,11 @@ class Service:
             # other refusal and a retry gets it again.
             if missing:
                 raise missing
-            if body["day"] < state.day:
+            # A scan may be late by up to 14 days, but not before an import.
+            earliest = state.day
+            if parts[-1] == "scans":
+                earliest = max(state.day - LATE_SCAN_DAYS, state.base_day)
+            if body["day"] < earliest:
                 raise _conflict("stale_time")
             status, event, render = operate(state, path_id if id_kind else caller, body)
         except v.ApiError as error:
@@ -561,14 +638,32 @@ class Service:
             raise v.invalid("as_of is a recorded day up to the highest accepted day")
         return int(text)
 
+    def _known(self, params, as_of):
+        """The cutoff for `known`: what was accepted before the day after it, or
+        None for everything accepted."""
+        text = params.get("known")
+        if text is None:
+            return None
+        state = self.store.state
+        if as_of is None or not _DAY.fullmatch(text):
+            raise v.invalid("known goes with as_of and is a day from it to the highest")
+        if not max(as_of, state.base_day) <= int(text) <= state.day:
+            raise v.invalid("known goes with as_of and is a day from it to the highest")
+        return state.cutoff(int(text))
+
     def _get_deployment(self, caller, deployment_id, query):
         state = self.store.state
         if not _owns(state, caller, deployment_id):
             raise v.not_found()
-        return {"deployment": state.deployment_view(deployment_id, self._as_of(_params(query)))}
+        as_of = self._as_of(_params(query))
+        if as_of is not None and as_of >= state.day:
+            as_of = None
+        return {"deployment": state.deployment_view(deployment_id, as_of)}
 
     def _get_summary(self, caller, path_id, query):
-        return self.store.state.summary(self._as_of(_params(query)))
+        params = _params(query)
+        as_of = self._as_of(params)
+        return self.store.state.summary(as_of, self._known(params, as_of))
 
     def _get_exposures(self, caller, path_id, query):
         state = self.store.state
@@ -589,6 +684,7 @@ class Service:
             if len(after) != 2 or not all(v.ID.fullmatch(part) for part in after):
                 raise v.invalid("after is <deployment_id>/<advisory_id>")
         as_of = self._as_of(params)
+        known = self._known(params, as_of)
         if as_of == state.day:
             as_of = None  # the end of the highest day is the present
 
@@ -601,12 +697,12 @@ class Service:
             if as_of is None:
                 ids = state.open_ids(deployment_id, ecosystem)
             else:
-                ids = state.ids_at(deployment_id, as_of, ecosystem)
+                ids = state.ids_at(deployment_id, as_of, known, ecosystem)
             start = 0
             if after is not None and deployment_id == after[0]:
                 start = bisect_right(ids, after[1])
             for index in range(start, len(ids)):
                 if len(page) == limit:
                     return {"exposures": page, "has_more": True}
-                page.append(state.exposure_view(deployment_id, ids[index], as_of))
+                page.append(state.exposure_view(deployment_id, ids[index], as_of, known))
         return {"exposures": page, "has_more": False}
