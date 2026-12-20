@@ -167,6 +167,7 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
     upgrades = []
 
     proposals = {}
+    rankings = {}
 
     def choose(did, root, fixes):
         available = domains[did]
@@ -220,7 +221,18 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
                 if bits & (1 << first):
                     yield first
                     bits ^= 1 << first
-            yield from sorted(indices(bits), key=rank, reverse=True)
+            # The same narrowed companion domains recur throughout a
+            # chain. Keep preference order local to this plan. Without
+            # an open exposure the score is just a positive rescaling
+            # of negative release risk, so its order is also reusable.
+            if bits:
+                key = p, scores.get((did, p)), bits, free & bits, p == root
+                ranked = rankings.get(key)
+                if ranked is None:
+                    ranked = sorted(indices(bits), key=rank, reverse=True)
+                    if len(rankings) < 8192:
+                        rankings[key] = ranked
+                yield from ranked
 
         best = None
         # Every cheaper proposal must cost at least one less slot. Each
@@ -232,7 +244,8 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
                               budget, paid, order)
             if result is None:
                 break
-            assignments, rest = result
+            assignments, rest, lower = result
+            floor = max(floor, lower)
             used = sum(not (paid.get(p, 0) & (1 << i))
                        for p, i in assignments.items())
             net = sum(gain(p, i) for p, i in assignments.items())

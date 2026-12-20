@@ -83,6 +83,30 @@ class Graph:
                     available |= 1 << i
             self.available[p] = available
 
+        # Pack all release positions into one integer, with one contiguous
+        # slice per package. A version forbids values at either end of a
+        # dependency. Compute all its forbidden neighbours in one operation.
+        self.offset = {}
+        self.owner = []
+        self.full = {}
+        self.below = {}
+        for p, keys in versions.items():
+            self.offset[p] = len(self.owner)
+            self.below[p] = (1 << len(self.owner)) - 1
+            self.full[p] = (1 << len(keys)) - 1
+            self.owner.extend([p] * len(keys))
+        self.forbidden = {}
+        self.common = {}
+        for p, links in self.links.items():
+            masks = []
+            for neighbours in links:
+                denied = 0
+                for q, allowed in neighbours.items():
+                    denied |= (self.full[q] ^ allowed) << self.offset[q]
+                masks.append(denied)
+            self.forbidden[p] = masks
+            self.common[p] = {1 << i: mask for i, mask in enumerate(masks)}
+
     def components(self, current):
         """Partition the scan by version constraints after presence checks.
 
@@ -136,35 +160,57 @@ class Graph:
         return current, domains
 
 
-def _consistent(graph, current, options):
-    """Propagate binary support until stable (arc consistency).
+def _consistent(graph, current, options, changed=None):
+    """Enforce arc consistency with the same support rules for all packages.
 
-    A neighbour may retain only values supported by at least one value
-    of the source. The pair of installed versions is always supported:
-    existing broken requirements matter only at an upgraded endpoint.
+    A value can be removed only when *every* possible source version
+    forbids it. Cache that intersection across deployments, then intersect
+    with the local choices and exempt pairs of unchanged versions.
     """
-    queue = list(options)
+    queue = list(options) if changed is None else changed
+    if not queue:
+        return True
     queued = set(queue)
+    live = installed = 0
+    offsets = graph.offset
+    for p, values in options.items():
+        live |= values << offsets[p]
+        installed |= current[p] << offsets[p]
+
     while queue:
         p = queue.pop()
         queued.remove(p)
         values = options[p]
-        for q, restricted in graph.edges[p].items():
-            if q not in options or values & ~restricted:
-                continue
-            domain = options[q]
-            supported = domain & current[q] if values & current[p] else 0
-            for i in indices(values):
-                supported |= graph.links[p][i][q] & domain
-                if supported == domain:
-                    break
-            if not supported:
+        cache = graph.common[p]
+        denied = cache.get(values)
+        if denied is None:
+            masks = graph.forbidden[p]
+            denied = masks[values.bit_length() - 1]
+            rest = values & (values - 1)
+            # Start at both ends. Monotone ranges often reach their full
+            # union immediately. Always account for remaining versions.
+            denied &= masks[(values ^ rest).bit_length() - 1]
+            rest &= (1 << (values.bit_length() - 1)) - 1
+            while rest and denied:
+                i = rest.bit_length() - 1
+                denied &= masks[i]
+                rest ^= 1 << i
+            if len(cache) < 4096:
+                cache[values] = denied
+        removed = denied & live
+        if values & current[p]:
+            removed &= ~installed
+        live ^= removed
+        while removed:
+            q = graph.owner[removed.bit_length() - 1]
+            removed &= graph.below[q]
+            keep = (live >> offsets[q]) & graph.full[q]
+            if not keep:
                 return False
-            if supported != domain:
-                options[q] = supported
-                if q not in queued:
-                    queued.add(q)
-                    queue.append(q)
+            options[q] = keep
+            if q not in queued:
+                queued.add(q)
+                queue.append(q)
     return True
 
 
@@ -189,14 +235,16 @@ def _components(graph, options, forced):
     return groups
 
 
-def _restrict(graph, options, p, i):
+def _restrict(graph, options, p, i, changed=None):
     """Commit one choice. Reverse requirements are already in the links."""
     del options[p]
     for q, allowed in graph.links[p][i].items():
-        if q in options:
+        if q in options and options[q] & ~allowed:
             options[q] &= allowed
             if not options[q]:
                 return False
+            if changed is not None:
+                changed.append(q)
     return True
 
 
@@ -229,7 +277,7 @@ def _direct_fit(graph, current, domains, root, targets, remaining, paid):
 
 
 def find_set(graph, current, domains, root, targets, remaining, paid, order):
-    """Find a compatible extension without mutating the accepted plan."""
+    """Return a compatible extension, remaining domains and a slot lower bound."""
     targets &= domains.get(root, 0)
     if not remaining:
         targets &= paid.get(root, 0)
@@ -289,6 +337,14 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
     def spend(solution):
         return sum(cost(p, i) for p, i in solution.items())
 
+    def excluded(solution):
+        # Every chosen version has to be compatible with the final scan.
+        # Combine the restrictions once, including reverse dependencies.
+        denied = 0
+        for p, i in solution.items():
+            denied |= graph.forbidden[p][i]
+        return denied
+
     def independent(groups, budget):
         # Different groups can share no package and hence no slot on this
         # deployment. Reserve the lower bounds of all later groups. Minimize
@@ -315,12 +371,13 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
             budget -= used
         return combined
 
-    def visit(options, budget, propagated=False):
+    def visit(options, budget, propagated=False, changed=None):
         if budget < 0 or minimum(options) > budget:
             return None
         if not propagated:
-            options = options.copy()
-            if not _consistent(graph, current, options):
+            # Both the initial and branched domains are private copies.
+            # A parent at fixed point needs only changed neighbours queued.
+            if not _consistent(graph, current, options, changed):
                 return None
         forced = {p for p, bits in options.items() if not bits & current[p]}
         if not forced:
@@ -356,10 +413,12 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
                 bits &= paid[p]
             witness[p] = next(iter(order(p, bits, paid.get(p, 0))))
         if spend(witness) <= budget:
-            selected = {p: 1 << i for p, i in witness.items()}
-            if all((selected.get(q, current[q]) & allowed)
-                   for p, i in witness.items()
-                   for q, allowed in graph.links[p][i].items() if q in options):
+            denied = excluded(witness)
+            for q in options:
+                value = 1 << witness[q] if q in witness else current[q]
+                if denied & (value << graph.offset[q]):
+                    break
+            else:
                 return witness
 
         groups = _components(graph, options, pending) if len(pending) > 1 else []
@@ -381,9 +440,10 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
             ))
             for i in order(p, choices(p), paid.get(p, 0)):
                 narrowed = options.copy()
-                if not _restrict(graph, narrowed, p, i):
+                changed = []
+                if not _restrict(graph, narrowed, p, i, changed):
                     continue
-                result = visit(narrowed, budget - cost(p, i))
+                result = visit(narrowed, budget - cost(p, i), changed=changed)
                 if result is not None:
                     result[p] = i
                     return result
@@ -401,7 +461,7 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
     if _restrict(graph, rest, root, first) and all(
         rest[q] & current[q] for q in graph.links[root][first] if q in rest
     ):
-        return {root: first}, rest
+        return {root: first}, rest, (0 if free & targets else 1)
 
     start = domains.copy()
     start[root] = targets
@@ -410,8 +470,15 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
         return None
     # Commit only the constraints due to actual upgrades. In particular,
     # preserve other valid options for future additions to this deployment.
-    rest = domains.copy()
-    for p, i in result.items():
-        if not _restrict(graph, rest, p, i):
+    denied = excluded(result)
+    rest = {}
+    for p, values in domains.items():
+        if p in result:
+            continue
+        rest[p] = values & ~(denied >> graph.offset[p])
+        if not rest[p] & current[p]:
             raise AssertionError("inconsistent assignment")
-    return result, rest
+    # The initial propagation only removed unsupported versions. Search
+    # branches operated on copies, so this lower bound applies to every
+    # solution for the original targets, including cheaper alternatives.
+    return result, rest, minimum(start)
