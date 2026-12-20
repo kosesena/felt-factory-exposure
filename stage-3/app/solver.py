@@ -86,7 +86,7 @@ class Graph:
         """Leave scanned versions eligible to stay put, even after a yank."""
         current = {}
         domains = {}
-        for p, version in installed.items():
+        for p, version in sorted(installed.items()):
             i = bisect_left(self.versions[p], version)
             present = 1 << i
             candidates = self.available[p] & -(present << 1)
@@ -177,6 +177,43 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
         return sum(not (bits & (current[p] | paid.get(p, 0)))
                    for p, bits in options.items())
 
+    def too_costly(options, forced, spare):
+        """Count disjoint demands not included in the simple slot bound.
+
+        A forced upgrade can require one of several other packages to
+        move, without forcing any individual one. For each source, take
+        the minimum number of neighbours that must leave their current
+        or already-paid versions, over all choices of the source. Exclude
+        the union of these neighbours from subsequent counts so even a
+        dependency shared by many clients is never counted twice.
+        """
+        free = {p: choices for p, bits in options.items()
+                if (choices := bits & (current[p] | paid.get(p, 0)))}
+        for p in sorted(forced):
+            values = options[p]
+            if values.bit_count() == 1:
+                # Propagation already applied this value's constraints.
+                continue
+            affected = set()
+            guaranteed = len(free)
+            for i in indices(values):
+                needed = 0
+                for q, allowed in graph.links[p][i].items():
+                    if q in free and not (free[q] & allowed):
+                        needed += 1
+                        affected.add(q)
+                if not needed:
+                    guaranteed = 0
+                    break
+                guaranteed = min(guaranteed, needed)
+            if guaranteed:
+                spare -= guaranteed
+                if spare < 0:
+                    return True
+                for q in affected:
+                    del free[q]
+        return False
+
     def spend(solution):
         return sum(cost(p, i) for p, i in solution.items())
 
@@ -232,6 +269,26 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
         pending = forced.difference(fixed)
         if not pending:
             return fixed
+
+        # Only use the extra lower bound to prove infeasibility. It does
+        # not identify which member of a disjunction needs a paid slot.
+        if budget < len(options) and too_costly(options, pending, budget - lower):
+            return None
+
+        # A compatible first choice for every forced package is already
+        # a complete witness. Check it in one pass before branching.
+        witness = fixed.copy()
+        for p in sorted(pending):
+            bits = options[p]
+            if lower == budget and bits & paid.get(p, 0):
+                bits &= paid[p]
+            witness[p] = next(iter(order(p, bits, paid.get(p, 0))))
+        if spend(witness) <= budget:
+            selected = {p: 1 << i for p, i in witness.items()}
+            if all((selected.get(q, current[q]) & allowed)
+                   for p, i in witness.items()
+                   for q, allowed in graph.links[p][i].items() if q in options):
+                return witness
 
         groups = _components(graph, options, pending) if len(pending) > 1 else []
         if len(groups) > 1:

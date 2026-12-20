@@ -2,6 +2,7 @@
 
 from bisect import bisect_left
 from collections import defaultdict
+from heapq import heapify, heappop, heappush
 from itertools import accumulate
 from math import lcm
 
@@ -121,6 +122,8 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
     pooled = {p: [0] * len(keys) for p, keys in versions.items() if p[0] != "plain"}
     candidates = []
     repeated = {}
+    profiles = {}
+    profile_ids = {}
 
     # Score every distinct fixing target, including the second choices
     # of deployments that could share one slot. The solver checks actual
@@ -129,23 +132,25 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
         deployment = deployments[did]
         old, options = graph.domains(deployment["packages"])
         current[did], domains[did] = old, options
+        per_package = []
+        horizon = horizons[did]
+        criticality = deployment["criticality"]
         for p, items in packages.items():
             targets = options[p] ^ old[p]
             if not targets:
                 continue
-            horizon = horizons[did]
-            criticality = deployment["criticality"]
             # A large version history may be identical across the fleet.
             # Only deadlines crossed in this window affect the score.
             cache_key = (p, old[p], targets, horizon, criticality, tuple(
                 (aid, max(0, left)) for aid, left in items if left < horizon
             ))
             if cache_key not in repeated:
-                repeated[cache_key] = _savings(
+                repeated[cache_key] = len(repeated), _savings(
                     items, risk[p], old[p].bit_length() - 1, targets,
                     horizon, criticality
                 )
-            fixes, closing, benefit = repeated[cache_key]
+            score_id, (fixes, closing, benefit) = repeated[cache_key]
+            per_package.append((p, score_id))
             gains[did, p] = benefit
             if not fixes:
                 continue
@@ -154,17 +159,41 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
                 for i in closing:
                     if benefit[i] > 0:
                         totals[i] += benefit[i]
-            candidates.append((did, p, fixes, closing))
+            candidates.append((did, p, fixes, closing, score_id))
+        # Canonical deployment state for this request. Identical profiles
+        # have the same order of preferred releases and companion scores.
+        profile = (tuple(old.items()), horizon, criticality, tuple(sorted(per_package)))
+        profiles[did] = profile_ids.setdefault(profile, len(profile_ids))
 
     preferred = {}
     paid = {}
     remaining = slots
     upgrades = []
 
+    proposals = {}
+
     def choose(did, root, fixes):
-        """Compare the preferred fix with feasible lower-cost alternatives."""
-        if root not in domains[did]:
+        options = domains[did]
+        if root not in options:
             return None
+        # A set changes each remaining installation at most once. Larger
+        # budgets therefore have the same feasible sets. Include current
+        # restrictions and paid targets even when two scans are identical.
+        cap = min(remaining, len(options))
+        sharing = tuple((p, bits & paid[p]) for p, bits in options.items()
+                        if p in paid and bits & paid[p]) if paid else ()
+        key = profiles[did], root, fixes, cap, tuple(options.items()), sharing
+        if key in proposals:
+            return proposals[key]
+        result = evaluate(did, root, fixes, cap)
+        # Bound the cache, never the solver. Cached domains are immutable
+        # by convention: every extension starts from a fresh copy.
+        if len(proposals) < 4096:
+            proposals[key] = result
+        return result
+
+    def evaluate(did, root, fixes, budget):
+        """Compare the preferred fix with feasible lower-cost alternatives."""
         scale = horizons[did] * deployments[did]["criticality"]
 
         def gain(p, i):
@@ -194,7 +223,6 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
                     bits ^= 1 << first
             yield from sorted(indices(bits), key=rank, reverse=True)
 
-        budget = remaining
         best = None
         # Every cheaper proposal must cost at least one less slot. Each
         # search is exhaustive for feasibility at that budget. A positive
@@ -221,22 +249,25 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
             budget = used - 1
         return best
 
-    # Check each deployment's best target before sorting the queue. If
-    # today's highest-ranked release requires another package, the score
-    # includes the cost and benefit of the entire compatible set.
+    # Seed the queue with per-target estimates. Price the complete
+    # dependency set lazily, when the request reaches the front, rather
+    # than solving for every exposed package before spending the first slot.
     queue = []
-    for did, p, fixes, closing in candidates:
+    favourites = {}
+    for did, p, fixes, closing, score_id in candidates:
         benefit = gains[did, p]
-        best = max(closing, key=benefit.__getitem__)
-        if p in pooled and benefit[best] > 0:
-            totals = pooled[p]
-            best = max((i for i in closing if benefit[i] > 0),
-                       key=lambda i: (totals[i], benefit[i]))
-        preferred[did, p] = best
-        proposal = choose(did, p, fixes)
-        if proposal is not None:
-            (_, rate, net, _), _, _ = proposal
-            queue.append((-rate, -net, did, p, fixes, domains[did], proposal))
+        if score_id not in favourites:
+            best = max(closing, key=benefit.__getitem__)
+            if p in pooled and benefit[best] > 0:
+                totals = pooled[p]
+                best = max((i for i in closing if benefit[i] > 0),
+                           key=lambda i: (totals[i], benefit[i]))
+            favourites[score_id] = best
+        best = preferred[did, p] = favourites[score_id]
+        own = benefit[best]
+        estimate = pooled[p][best] if p in pooled and own > 0 else own
+        queue.append((-estimate * UNITS, -own, did, p, fixes, False))
+    heapify(queue)
 
     def commit(did, proposal):
         nonlocal remaining
@@ -255,23 +286,31 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
     # intervening plan pays at least the slots that sharing would save.
     # Reprice feasible choices when the deployment or shared costs change.
     deferred = []
-    queue.sort(key=lambda row: row[:4])
-    for _, _, did, p, fixes, original, proposal in queue:
+    while queue:
+        _, _, did, p, fixes, priced = heappop(queue)
         if not remaining and not (fixes & paid.get(p, 0)):
+            if not paid:
+                break
             continue
-        if (domains[did] is not original or len(proposal[1]) > remaining
-                or (p[0] != "plain" and paid)):
-            proposal = choose(did, p, fixes)
+        if p not in domains[did]:
+            continue
+        proposal = choose(did, p, fixes)
         if proposal is None:
             continue
-        if proposal[0][2] > 0:
-            commit(did, proposal)
+        (free, rate, net, _), _, _ = proposal
+        if net <= 0:
+            if remaining:
+                deferred.append((-net, did, p, fixes))
+        elif not priced and not free and queue and (-rate, -net) > queue[0][:2]:
+            # Reinsert once at the actual saving per slot. Recheck the
+            # proposal on removal against any intervening commitments.
+            heappush(queue, (-rate, -net, did, p, fixes, True))
         else:
-            deferred.append((did, p, fixes))
-    for candidate in deferred:
+            commit(did, proposal)
+    for _, did, p, fixes in sorted(deferred):
         if not remaining:
             break
-        proposal = choose(*candidate)
+        proposal = choose(did, p, fixes)
         if proposal is not None:
-            commit(candidate[0], proposal)
+            commit(did, proposal)
     return upgrades
