@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Fleet overview · The Felt Factory</title>
+  <link rel="icon" href="/dashboard/assets/art/felt-star-hd.png">
+  <link rel="stylesheet" href="/dashboard/assets/dashboard.css">
+  <script src="/dashboard/assets/dashboard.js" defer></script>
+  <script src="/dashboard/assets/workshop.js" defer></script>
+</head>
+<body>
+  <header>
+    <a href="#fleet" data-view="fleet" class="brand">
+      <svg viewBox="0 0 40 40" width="34" height="34" aria-hidden="true" fill="currentColor">
+        <path d="M16 2Q17 18 32 20Q18 21 16 38Q14 22 0 20Q14 18 16 2M32 0Q33 8 40 9Q33 10 32 18Q31 10 24 9Q31 8 32 0"/>
+      </svg>The Felt Factory
+    </a>
+    <nav aria-label="Destinations">
+      <a href="#fleet" data-view="fleet" aria-current="page">Fleet</a>
+      <a href="#control" data-view="control">Control Room</a>
+      <a href="#factory" data-view="factory">Star Factory</a>
+      <a href="#galaxy" data-view="galaxy">Galaxy</a>
+    </nav>
+    <span class="demo">Offline demo</span>
+  </header>
+
+  <main id="fleet" class="page">
+    <section class="hero">
+      <div class="intro">
+        <div class="kicker">Exposure &nbsp; / &nbsp; Operations</div>
+        <h1 tabindex="-1">Fleet overview</h1>
+        <p class="lead">Review open exposures, track deadlines and see which deployments need attention.</p>
+      </div>
+      <form id="access" autocomplete="off">
+        <label for="token">Ops token</label>
+        <div class="actions">
+          <input id="token" type="text" data-testid="dashboard-token" placeholder="Enter your ops token" spellcheck="false" autocapitalize="none" autocomplete="off">
+          <button class="primary" data-testid="dashboard-open" type="submit">Open fleet <span aria-hidden="true">→</span></button>
+          <button id="refresh" data-testid="dashboard-refresh" type="button" hidden>Refresh</button>
+        </div>
+        <p id="failure" role="alert" data-testid="dashboard-error" hidden></p>
+        <p id="progress" role="status"></p>
+      </form>
+    </section>
+    <section id="records" aria-label="Fleet records" hidden>
+      <dl id="metrics">
+        <div><dt>Day</dt><dd data-testid="summary-day"></dd></div>
+        <div><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
+        <div><dt>Overdue</dt><dd data-testid="summary-overdue"></dd></div>
+        <div><dt>Exploited</dt><dd data-testid="summary-exploited-open"></dd></div>
+        <div><dt>Risk</dt><dd data-testid="summary-risk"></dd></div>
+      </dl>
+      <div class="toolbar">
+        <div><h2>Open exposures</h2><p id="scope" role="status"></p></div>
+        <label>Ecosystem
+          <select id="filter" data-testid="exposures-ecosystem">
+            <option value="">All ecosystems</option>
+            <option value="plain">plain</option>
+            <option value="wren">wren</option>
+            <option value="heron">heron</option>
+            <option value="crane">crane</option>
+          </select>
+        </label>
+      </div>
+      <table aria-label="Open exposures in API order">
+        <thead><tr><th>Deployment</th><th>Advisory</th><th>Package</th><th>Version</th><th>Fix by day</th><th>State</th></tr></thead>
+        <tbody data-testid="exposures" id="rows"></tbody>
+      </table>
+      <p class="empty" id="noRows" hidden>No open exposures match this filter.</p>
+    </section>
+  </main>
+
+  <main id="control" class="page" hidden>
+    <div class="panorama">
+      <img src="/dashboard/assets/art/team-room.png" alt="Five crew members at their desks beneath a spiral galaxy">
+      <div id="desks"></div>
+    </div>
+    <div class="room-title">
+      <div><div class="kicker">Orbital station / demo</div><h1 tabindex="-1">Control Room</h1></div>
+      <button class="motion" type="button">Pause</button>
+    </div>
+    <aside class="glass rooms" aria-label="Workrooms and crew">
+      <h2>Workrooms</h2>
+      <a href="#control" data-view="control"><span aria-hidden="true">⌂</span><div>Control Room<small>Factory chat</small></div></a>
+      <a href="#factory" data-view="factory"><span aria-hidden="true">✧</span><div>Star Factory<small>Assembly line</small></div></a>
+      <a href="#galaxy" data-view="galaxy"><span aria-hidden="true">◎</span><div>Galaxy<small>Exposure map</small></div></a>
+      <h2>Crew</h2>
+      <div id="crew"></div>
+    </aside>
+    <section class="glass chat" aria-label="Factory chat">
+      <div class="between"><h2>Factory Chat</h2><button id="replay">Replay</button></div>
+      <p class="kicker">Simulation</p>
+      <div class="tabs" role="group" aria-label="Chat views">
+        <button data-tab="group" aria-pressed="true">Group chat</button>
+        <button data-tab="activity" aria-pressed="false">Activity</button>
+        <button data-tab="profile" aria-pressed="false">Profile</button>
+      </div>
+      <div id="thread" role="region" aria-label="Simulated discussion" tabindex="0"></div>
+      <a class="button" href="#galaxy" data-view="galaxy">Explore galaxy <span aria-hidden="true">↗</span></a>
+    </section>
+  </main>
+
+  <main id="factory" class="page" hidden>
+    <div class="factory-heading between">
+      <div><div class="kicker">Workshop / simulation</div><h1 tabindex="-1">Star Factory</h1></div>
+      <button class="motion" type="button">Pause</button>
+    </div>
+    <div class="machine">
+      <canvas id="line" width="1672" height="941" role="img" aria-label="Core welds a felt star, Product polishes it, Audit seals it, Verify stamps it and Lead throws a completed star into the portal."></canvas>
+      <div id="stations"></div>
+    </div>
+    <ol id="steps" aria-label="Assembly stations"></ol>
+    <p id="artError" role="alert" hidden>Workshop artwork could not load. Reload this page to try again.</p>
+  </main>
+
+  <main id="galaxy" class="page" hidden>
+    <div class="sky" aria-hidden="true"></div>
+    <div class="between">
+      <div><div class="kicker">Exposure map</div><h1 tabindex="-1">Galaxy</h1></div>
+      <a class="button" href="#fleet" data-view="fleet">View fleet <span aria-hidden="true">→</span></a>
+    </div>
+    <p id="legend"></p>
+    <div id="stars" aria-label="Exposure stars"></div>
+  </main>
+</body>
+</html>
