@@ -276,14 +276,16 @@ def _direct_fit(graph, current, domains, root, targets, remaining, paid):
     return False
 
 
-def _capacity_shortfall(graph, current, options, pending):
-    """Can too few neighbour versions serve the forced packages together?"""
+def _extra_slots(graph, current, options, pending, paid):
+    """Lower bound for optional neighbours alone, or None if impossible."""
     optional = {q for q, bits in options.items() if bits & current[q]}
     if not optional:
-        return False
+        return 0
 
     layers = {}
     demand = 0
+    occupied = {}
+    distinct = 0
     for p in sorted(pending):
         # Count p only if *every* choice disallows staying put on at
         # least one optional neighbour. The neighbour can vary by choice.
@@ -304,6 +306,15 @@ def _capacity_shortfall(graph, current, options, pending):
             # Merge p's alternatives so each q version counts p once.
             # Layer k holds the versions serving at least k+1 packages.
             demand += 1
+            # Greedily pack demands with disjoint (package, version)
+            # support. One slot cannot satisfy two of these demands.
+            # Skip any demand with even one potentially free option.
+            if all(not mask & (paid.get(q, 0) | occupied.get(q, 0))
+                   for q, mask in support.items()):
+                distinct += 1
+                for q, mask in support.items():
+                    occupied[q] = occupied.get(q, 0) | mask
+
             for q, mask in support.items():
                 counts = layers.setdefault(q, [])
                 for k, seen in enumerate(counts):
@@ -318,8 +329,30 @@ def _capacity_shortfall(graph, current, options, pending):
             # overestimates what can be served, even with free upgrades.
             # A shortfall for any prefix rules out the whole assignment.
             if demand > sum(map(len, layers.values())):
-                return True
-    return False
+                return None
+
+    if demand == distinct:
+        return distinct
+
+    # Credit each neighbour's best already-paid version. Spending one
+    # slot on it can raise that capacity only by the difference between
+    # its best unrestricted and free versions. Using the largest gains
+    # first is optimistic because several hubs may cover the same demand.
+    gains = []
+    for q, counts in layers.items():
+        free = paid.get(q, 0)
+        capacity = len(counts)
+        while capacity and not counts[capacity - 1] & free:
+            capacity -= 1
+        demand -= capacity
+        gains.append(len(counts) - capacity)
+    if demand <= 0:
+        return distinct
+    for slots, gain in enumerate(sorted(gains, reverse=True), 1):
+        demand -= gain
+        if demand <= 0:
+            return max(distinct, slots)
+    return None
 
 
 def find_set(graph, current, domains, root, targets, remaining, paid, order):
@@ -417,7 +450,10 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
             budget -= used
         return combined
 
+    initial_extra = 0
+
     def visit(options, budget, propagated=False, changed=None):
+        nonlocal initial_extra
         if budget < 0 or minimum(options) > budget:
             return None
         if not propagated:
@@ -467,8 +503,14 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
             else:
                 return witness
 
-        if len(pending) > 1 and _capacity_shortfall(graph, current, options, pending):
-            return None
+        if len(pending) > 1:
+            extra = _extra_slots(graph, current, options, pending, paid)
+            if extra is None or lower + extra > budget:
+                return None
+            # Only the initial domains give a bound valid for every
+            # branch. Keep the existing witness and branch order intact.
+            if options is start:
+                initial_extra = extra
 
         groups = _components(graph, options, pending) if len(pending) > 1 else []
         if len(groups) > 1:
@@ -530,4 +572,4 @@ def find_set(graph, current, domains, root, targets, remaining, paid, order):
     # The initial propagation only removed unsupported versions. Search
     # branches operated on copies, so this lower bound applies to every
     # solution for the original targets, including cheaper alternatives.
-    return result, rest, minimum(start)
+    return result, rest, minimum(start) + initial_extra
