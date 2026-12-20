@@ -110,8 +110,9 @@ def upgrade_stage3(data, history):
     """A stage-3 snapshot and history in this stage's shape.
 
     Its advisories were never amended or withdrawn, it has no acceptances and
-    no late scans: all of it happened at seq 0, before anything here. Pending
-    plans are not carried over.
+    no late scans: all of it happened at seq 0, before anything here. A plan
+    it was still searching stays pending, to be searched here from the state
+    it was accepted in.
     """
     rows = []
     scanned_days = {}
@@ -146,6 +147,15 @@ def upgrade_stage3(data, history):
             rows.append(["F", advisory_id, 0, item["exploited_day"]])
         advisories.append({**item, "amended_day": None, "withdrawn_day": None})
     exposures = [[d, a, opened] for d, a, opened, _ in data["exposures"]]
+    pending = [
+        {
+            **record,
+            "inputs": _dumps(upgrade_stage3(json.loads(record["inputs"]), [])[0])
+            if record["inputs"]
+            else "",
+        }
+        for record in data.get("pending", [])
+    ]
     return {
         **data,
         "base_day": data["day"],
@@ -154,7 +164,7 @@ def upgrade_stage3(data, history):
         "advisories": advisories,
         "exposures": exposures,
         "seeds": exposures,
-        "pending": [],
+        "pending": pending,
     }, rows
 
 
@@ -854,7 +864,7 @@ class State:
 
     def _criticality_at(self, deployment_id, day):
         index = max(bisect_right(self.change_days[deployment_id], day) - 1, 0)
-        return self.change_log[deployment_id][index]
+        return self.change_log[deployment_id][index][0]
 
     def _severity_at(self, advisory_id, day):
         defs = self.defs[advisory_id]
