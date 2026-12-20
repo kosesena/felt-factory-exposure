@@ -1,0 +1,376 @@
+"""The fleet model: what runs, what is released and published, what is exposed.
+
+State changes only through apply(event). Events are validated before they are
+built, so the same events replayed from the journal give the same state.
+"""
+
+from app import validate as v
+
+RESET_FIELDS = ("teams", "deployments", "feed_token", "scanner_token", "ops_token")
+
+
+def fix_days(severity):
+    if severity >= 90:
+        return 7
+    if severity >= 70:
+        return 30
+    if severity >= 40:
+        return 90
+    return 180
+
+
+def inside(version, ranges):
+    return any(
+        (introduced is None or version >= introduced)
+        and (fixed is None or version < fixed)
+        for introduced, fixed in ranges
+    )
+
+
+def _optional_version(value):
+    return None if value is None else v.parse_version(value)
+
+
+def _optional_text(version):
+    return None if version is None else v.format_version(version)
+
+
+class State:
+    def __init__(self):
+        self.day = 0
+        self.teams = []
+        self.deployments = {}
+        self.order = []        # deployment ids, sorted
+        self.tokens = {}       # current token -> caller
+        self.current = {}      # caller -> current token
+        self.held = set()      # every token any caller holds or has held
+        self.releases = {}     # package -> {version: release day}
+        self.advisories = {}
+        self.by_package = {}   # package -> [advisory id]
+        self.exposures = {}    # deployment id -> {advisory id: (opened_day, fix_by)}
+        self.plans = {}        # day -> (slots, upgrades)
+        # Per-deployment caches: there can be 180,000 open exposures, too many
+        # to walk on every request.
+        self._totals = {}      # deployment id -> see _totals_of
+        self._inputs = {}      # deployment id -> exposure rows for the planner
+
+    # -- construction -----------------------------------------------------
+
+    def _give_token(self, caller, token):
+        old = self.current.get(caller)
+        if old is not None:
+            del self.tokens[old]
+        self.current[caller] = token
+        self.tokens[token] = caller
+        self.held.add(token)
+
+    @classmethod
+    def from_reset(cls, body):
+        v.fields(body, RESET_FIELDS)
+        state = cls()
+
+        def claim(caller, token):
+            v.text(token)
+            if token in state.held:
+                raise v.invalid("tokens must be unique")
+            state._give_token(caller, token)
+
+        seen_teams = set()
+        for team in v.array(body["teams"]):
+            v.fields(team, ("team_id", "token"))
+            team_id = v.matching(team["team_id"], v.ID)
+            if team_id in seen_teams:
+                raise v.invalid("team ids must be unique")
+            seen_teams.add(team_id)
+            state.teams.append(team_id)
+            claim("team:" + team_id, team["token"])
+
+        for item in v.array(body["deployments"]):
+            v.fields(item, ("deployment_id", "team_id", "criticality", "windows"))
+            deployment_id = v.matching(item["deployment_id"], v.ID)
+            if deployment_id in state.deployments:
+                raise v.invalid("deployment ids must be unique")
+            team_id = v.matching(item["team_id"], v.ID)
+            if team_id not in seen_teams:
+                raise v.invalid("deployment of an unlisted team")
+            state.deployments[deployment_id] = {
+                "team_id": team_id,
+                "criticality": v.integer(item["criticality"], 1, 5),
+                "windows": v.windows(item["windows"]),
+                "packages": {},
+                "last_scan_day": None,
+            }
+
+        claim("feed", body["feed_token"])
+        claim("scanner", body["scanner_token"])
+        claim("ops", body["ops_token"])
+        state.order = sorted(state.deployments)
+        return state
+
+    def snapshot(self):
+        return {
+            "day": self.day,
+            "teams": self.teams,
+            "deployments": [
+                [
+                    deployment_id,
+                    d["team_id"],
+                    d["criticality"],
+                    d["windows"],
+                    [[n, v.format_version(x)] for n, x in d["packages"].items()],
+                    d["last_scan_day"],
+                ]
+                for deployment_id, d in self.deployments.items()
+            ],
+            "current": [[c, t] for c, t in self.current.items()],
+            "held": sorted(self.held),
+            "releases": [
+                [package, v.format_version(version), day]
+                for package, versions in self.releases.items()
+                for version, day in versions.items()
+            ],
+            "advisories": [self.advisory_view(a) for a in self.advisories],
+            "exposures": [
+                [deployment_id, advisory_id, opened, fix_by]
+                for deployment_id, open_ in self.exposures.items()
+                for advisory_id, (opened, fix_by) in open_.items()
+            ],
+            "plans": [[day, slots, ups] for day, (slots, ups) in self.plans.items()],
+        }
+
+    @classmethod
+    def from_snapshot(cls, data):
+        state = cls()
+        state.day = data["day"]
+        state.teams = list(data["teams"])
+        for deployment_id, team_id, criticality, days, packages, scanned in data["deployments"]:
+            state.deployments[deployment_id] = {
+                "team_id": team_id,
+                "criticality": criticality,
+                "windows": days,
+                "packages": {n: v.parse_version(x) for n, x in packages},
+                "last_scan_day": scanned,
+            }
+        state.order = sorted(state.deployments)
+        for caller, token in data["current"]:
+            state._give_token(caller, token)
+        state.held.update(data["held"])
+        for package, version, day in data["releases"]:
+            state.releases.setdefault(package, {})[v.parse_version(version)] = day
+        for item in data["advisories"]:
+            state._store_advisory(item)
+        for deployment_id, advisory_id, opened, fix_by in data["exposures"]:
+            state.exposures.setdefault(deployment_id, {})[advisory_id] = (opened, fix_by)
+        state.plans = {day: (slots, ups) for day, slots, ups in data["plans"]}
+        return state
+
+    # -- changes ----------------------------------------------------------
+
+    def apply(self, event):
+        getattr(self, "_apply_" + event["type"])(event)
+        self.day = max(self.day, event["day"])
+
+    def _exposures_changed(self, deployment_id):
+        self._totals.pop(deployment_id, None)
+        self._inputs.pop(deployment_id, None)
+
+    def _store_advisory(self, item):
+        advisory_id = item["advisory_id"]
+        self.advisories[advisory_id] = {
+            "package": item["package"],
+            "ranges": [
+                (_optional_version(r["introduced"]), _optional_version(r["fixed"]))
+                for r in item["ranges"]
+            ],
+            "severity": item["severity"],
+            "likelihood": item["likelihood"],
+            "published_day": item["published_day"],
+            "exploited_day": item["exploited_day"],
+        }
+        self.by_package.setdefault(item["package"], []).append(advisory_id)
+
+    def _apply_release(self, event):
+        version = v.parse_version(event["version"])
+        self.releases.setdefault(event["package"], {})[version] = event["day"]
+
+    def _apply_advisory(self, event):
+        day = event["day"]
+        self._store_advisory({**event, "published_day": day, "exploited_day": None})
+        advisory = self.advisories[event["advisory_id"]]
+        for deployment_id, deployment in self.deployments.items():
+            version = deployment["packages"].get(advisory["package"])
+            if version is not None and inside(version, advisory["ranges"]):
+                self.exposures.setdefault(deployment_id, {})[event["advisory_id"]] = (
+                    day,
+                    day + fix_days(advisory["severity"]),
+                )
+                self._exposures_changed(deployment_id)
+
+    def _apply_exploited(self, event):
+        advisory_id = event["advisory_id"]
+        self.advisories[advisory_id]["exploited_day"] = event["day"]
+        for deployment_id, open_ in self.exposures.items():
+            if advisory_id in open_:
+                self._totals.pop(deployment_id, None)
+
+    def _apply_scan(self, event):
+        day = event["day"]
+        deployment_id = event["deployment_id"]
+        deployment = self.deployments[deployment_id]
+        packages = {
+            p["package"]: v.parse_version(p["version"]) for p in event["packages"]
+        }
+        deployment["packages"] = packages
+        deployment["last_scan_day"] = day
+        before = self.exposures.get(deployment_id, {})
+        after = {}
+        for name, version in packages.items():
+            for advisory_id in self.by_package.get(name, ()):
+                advisory = self.advisories[advisory_id]
+                if inside(version, advisory["ranges"]):
+                    # Still open: keeps its opening day and fix-by day.
+                    after[advisory_id] = before.get(advisory_id) or (
+                        day,
+                        day + fix_days(advisory["severity"]),
+                    )
+        self.exposures[deployment_id] = after
+        self._exposures_changed(deployment_id)
+
+    def _apply_change(self, event):
+        deployment = self.deployments[event["deployment_id"]]
+        for name in ("criticality", "windows"):
+            if name in event:
+                deployment[name] = event[name]
+
+    def _apply_token(self, event):
+        self._give_token(event["caller"], event["token"])
+
+    def _apply_plan(self, event):
+        self.plans[event["day"]] = (event["slots"], event["upgrades"])
+
+    # -- views ------------------------------------------------------------
+
+    def deployment_view(self, deployment_id):
+        d = self.deployments[deployment_id]
+        return {
+            "deployment_id": deployment_id,
+            "team_id": d["team_id"],
+            "criticality": d["criticality"],
+            "windows": d["windows"],
+            "packages": [
+                {"package": name, "version": v.format_version(version)}
+                for name, version in sorted(d["packages"].items())
+            ],
+            "last_scan_day": d["last_scan_day"],
+        }
+
+    def advisory_view(self, advisory_id):
+        a = self.advisories[advisory_id]
+        return {
+            "advisory_id": advisory_id,
+            "package": a["package"],
+            "ranges": [
+                {"introduced": _optional_text(i), "fixed": _optional_text(f)}
+                for i, f in a["ranges"]
+            ],
+            "severity": a["severity"],
+            "likelihood": a["likelihood"],
+            "published_day": a["published_day"],
+            "exploited_day": a["exploited_day"],
+        }
+
+    def exposure_view(self, deployment_id, advisory_id):
+        opened, fix_by = self.exposures[deployment_id][advisory_id]
+        advisory = self.advisories[advisory_id]
+        version = self.deployments[deployment_id]["packages"][advisory["package"]]
+        return {
+            "deployment_id": deployment_id,
+            "advisory_id": advisory_id,
+            "package": advisory["package"],
+            "version": v.format_version(version),
+            "opened_day": opened,
+            "fix_by": fix_by,
+            "exploited": advisory["exploited_day"] is not None,
+            "overdue": self.day > fix_by,
+        }
+
+    def _totals_of(self, deployment_id):
+        """(open, overdue, exploited, weight at criticality 1, good until day).
+
+        The last item is the earliest fix-by day not yet passed: the totals
+        hold until the highest accepted day goes beyond it.
+        """
+        cached = self._totals.get(deployment_id)
+        if cached is not None and (cached[4] is None or self.day <= cached[4]):
+            return cached
+        open_ = self.exposures[deployment_id]
+        overdue = exploited = weights = 0
+        until = None
+        for advisory_id, (_, fix_by) in open_.items():
+            advisory = self.advisories[advisory_id]
+            weight = advisory["severity"]
+            # exploited_day never exceeds the highest accepted day.
+            if advisory["exploited_day"] is not None:
+                exploited += 1
+                weight *= 10
+            if self.day > fix_by:
+                overdue += 1
+                weight *= 5
+            elif until is None or fix_by < until:
+                until = fix_by
+            weights += weight
+        cached = self._totals[deployment_id] = (len(open_), overdue, exploited, weights, until)
+        return cached
+
+    def summary(self):
+        total = overdue = exploited = risk = 0
+        for deployment_id in self.exposures:
+            count, late, known, weights, _ = self._totals_of(deployment_id)
+            total += count
+            overdue += late
+            exploited += known
+            risk += weights * self.deployments[deployment_id]["criticality"]
+        return {
+            "day": self.day,
+            "open_exposures": total,
+            "overdue": overdue,
+            "exploited_open": exploited,
+            "risk": risk,
+        }
+
+    def planner_inputs(self):
+        """The shapes app.planner.plan_upgrades takes.
+
+        The exposure rows are reused between plans; the planner does not
+        modify its inputs.
+        """
+        deployments = {
+            deployment_id: {
+                "criticality": d["criticality"],
+                "windows": list(d["windows"]),
+                "packages": dict(d["packages"]),
+            }
+            for deployment_id, d in self.deployments.items()
+        }
+        releases = {name: sorted(versions.items()) for name, versions in self.releases.items()}
+        advisories = {
+            advisory_id: {**a, "ranges": list(a["ranges"])}
+            for advisory_id, a in self.advisories.items()
+        }
+        exposures = []
+        for deployment_id in self.order:
+            rows = self._inputs.get(deployment_id)
+            if rows is None:
+                rows = self._inputs[deployment_id] = [
+                    {
+                        "deployment_id": deployment_id,
+                        "advisory_id": advisory_id,
+                        "opened_day": opened,
+                        "fix_by": fix_by,
+                    }
+                    for advisory_id, (opened, fix_by) in sorted(
+                        self.exposures.get(deployment_id, {}).items()
+                    )
+                ]
+            exposures += rows
+        return deployments, releases, advisories, exposures
