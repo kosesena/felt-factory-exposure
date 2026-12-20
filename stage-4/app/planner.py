@@ -39,7 +39,7 @@ def _index(day, versions, published):
         if exploited is not None and exploited <= day:
             weight *= 10
         spans = _spans(versions, advisory["ranges"])
-        details[aid] = weight, spans
+        details[aid] = weight, spans, 1 << i
         for lo, hi in spans:
             changes[lo] += weight
             changes[hi] -= weight
@@ -58,32 +58,39 @@ def _savings(items, index, installed, targets, horizon, criticality):
     """Loss avoided until the next regular window, holding exploit flags fixed."""
     costs, masks, details = index
     before = costs[installed] * horizon
-    penalties = None
+    adjustments = None
+    required = masks[installed]
     # Only continuing exposures can be overdue in a seven-day horizon.
     # Newly opened ones cannot cross their first deadline that soon.
-    for aid, days_left in items:
-        late = horizon - max(0, days_left)
-        if late <= 0:
+    for aid, days_left, covered in items:
+        if not covered and days_left >= horizon:
             continue
-        weight, spans = details[aid]
-        extra = 4 * weight * late
+        weight, spans, bit = details[aid]
+        if covered:
+            required &= ~bit
+        # The index charges one base weight per day. Remove covered days
+        # and charge the overdue multiplier only on uncovered late days.
+        # A continuing exposure gets the same correction after the move.
+        late = max(0, horizon - max(covered, days_left))
+        extra = weight * (4 * late - covered)
+        if not extra:
+            continue
         before += extra
-        if penalties is None:
-            penalties = [0] * (len(costs) + 1)
+        if adjustments is None:
+            adjustments = [0] * (len(costs) + 1)
         for lo, hi in spans:
-            penalties[lo] += extra
-            penalties[hi] -= extra
-    if penalties is not None:
-        penalties = list(accumulate(penalties))
+            adjustments[lo] += extra
+            adjustments[hi] -= extra
+    if adjustments is not None:
+        adjustments = list(accumulate(adjustments))
 
     fixes = 0
     closing = []
     benefits = {}
-    old = masks[installed]
     for i in indices(targets):
-        after = costs[i] * horizon + (penalties[i] if penalties else 0)
+        after = costs[i] * horizon + (adjustments[i] if adjustments else 0)
         benefits[i] = (before - after) * criticality
-        if old & ~masks[i]:
+        if required & ~masks[i]:
             fixes |= 1 << i
             closing.append(i)
     return fixes, closing, benefits
@@ -108,7 +115,15 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
         if did in horizons:
             aid = exposure["advisory_id"]
             p = advisories[aid]["package"]
-            opened[did][p].append((aid, exposure["fix_by"] + 1 - day))
+            # Every acceptance starts on its request day, so coverage
+            # from this snapshot forward is a single inclusive prefix.
+            covered = 0
+            for start, until in exposure.get("accepted", ()):
+                if start <= day <= until:
+                    covered = max(covered, until - day + 1)
+            if covered:
+                covered = min(covered, horizons[did])
+            opened[did][p].append((aid, exposure["fix_by"] + 1 - day, covered))
     if not opened:
         return []
 
@@ -140,9 +155,11 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
             if not targets:
                 continue
             # A large version history may be identical across the fleet.
-            # Only deadlines crossed in this window affect the score.
+            # Coverage changes both the score and which targets count
+            # as fixes, even if the deadline lies beyond this window.
             cache_key = (p, old[p], targets, horizon, criticality, tuple(
-                (aid, max(0, left)) for aid, left in items if left < horizon
+                (aid, max(0, left), covered) for aid, left, covered in items
+                if covered or left < horizon
             ))
             if cache_key not in repeated:
                 repeated[cache_key] = len(repeated), _savings(

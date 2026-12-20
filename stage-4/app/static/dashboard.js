@@ -65,6 +65,10 @@ function itemId(item) {
   return `${item.deployment_id}/${item.advisory_id}`;
 }
 
+function acceptanceNote(item) {
+  return item.accepted_until == null ? "" : `Risk accepted through day ${item.accepted_until}`;
+}
+
 function discussion(item) {
   if (!item) return [
     "Choose an exposure in Galaxy to review it here.",
@@ -75,11 +79,16 @@ function discussion(item) {
   ];
   const {deployment_id:d, advisory_id:a, ecosystem:e, package:p, version:v,
          opened_day:opened, fix_by:due, exploited, overdue} = item;
+  const acceptance = acceptanceNote(item);
   return [
-    `${exploited || overdue ? "Prioritize" : "Schedule"} a review of ${a} on ${d}. The fix-by day is ${due}.`,
+    acceptance
+      ? `Review ${a} on ${d} by the end of day ${item.accepted_until}. The fix-by day is ${due}.`
+      : `${exploited || overdue ? "Prioritize" : "Schedule"} a review of ${a} on ${d}. The fix-by day is ${due}.`,
     `${d} runs ${e} ${p} at ${v}. This exposure opened on day ${opened}.`,
     `In Fleet, choose ${e} and look for ${d} / ${a}. Press Escape here to return to its star.`,
-    `${a} is ${overdue ? "past" : "within"} its deadline on day ${snapshot.summary.day}. The exposure record alone cannot confirm an available fix.`,
+    acceptance
+      ? `${acceptance}. On day ${snapshot.summary.day}, ${a} on ${d} adds 0 to the fleet risk score. The record alone cannot confirm an available fix.`
+      : `${a} is ${overdue ? "past" : "within"} its deadline on day ${snapshot.summary.day}. The exposure record alone cannot confirm an available fix.`,
     `The record for ${a} shows exploited = ${exploited}, overdue = ${overdue}. Its displayed state is ${stateOf(item)}.`
   ];
 }
@@ -102,6 +111,8 @@ function displayChat(mode = "group", replay = false) {
     for (const [label, value] of [["Opened", selected.opened_day], ["Fix by", selected.fix_by], ["Fleet day", snapshot.summary.day]]) {
       thread.append(node("p", `${label} · Day ${value}`));
     }
+    const acceptance = acceptanceNote(selected);
+    if (acceptance) thread.append(node("p", acceptance));
     return;
   }
   const cards = crew.map(([name, role], i) => {
@@ -252,9 +263,21 @@ function render() {
     ]) {
       const cell = node("td");
       cell.dataset.label = label;
-      if (suffix) cell.dataset.testid = `${key}-${suffix}`;
-      if (suffix === "state") cell.append(node("span", state, "status " + state));
-      else cell.textContent = value;
+      if (suffix === "state") {
+        const badge = node("span", state, "status " + state);
+        badge.dataset.testid = `${key}-state`;
+        const acceptance = acceptanceNote(item);
+        if (acceptance) {
+          const details = node("div");
+          details.append(badge, node("div", acceptance, "acceptance"));
+          cell.append(details);
+        } else {
+          cell.append(badge);
+        }
+      } else {
+        if (suffix) cell.dataset.testid = `${key}-${suffix}`;
+        cell.textContent = value;
+      }
       row.append(cell);
     }
     rows.append(row);
