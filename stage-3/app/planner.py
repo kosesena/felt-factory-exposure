@@ -122,8 +122,8 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
     pooled = {p: [0] * len(keys) for p, keys in versions.items() if p[0] != "plain"}
     candidates = []
     repeated = {}
-    profiles = {}
-    profile_ids = {}
+    groups = {}
+    scores = {}
 
     # Score every distinct fixing target, including the second choices
     # of deployments that could share one slot. The solver checks actual
@@ -132,7 +132,7 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
         deployment = deployments[did]
         old, options = graph.domains(deployment["packages"])
         current[did], domains[did] = old, options
-        per_package = []
+        groups[did] = graph.components(old)
         horizon = horizons[did]
         criticality = deployment["criticality"]
         for p, items in packages.items():
@@ -150,7 +150,7 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
                     horizon, criticality
                 )
             score_id, (fixes, closing, benefit) = repeated[cache_key]
-            per_package.append((p, score_id))
+            scores[did, p] = score_id
             gains[did, p] = benefit
             if not fixes:
                 continue
@@ -160,10 +160,6 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
                     if benefit[i] > 0:
                         totals[i] += benefit[i]
             candidates.append((did, p, fixes, closing, score_id))
-        # Canonical deployment state for this request. Identical profiles
-        # have the same order of preferred releases and companion scores.
-        profile = (tuple(old.items()), horizon, criticality, tuple(sorted(per_package)))
-        profiles[did] = profile_ids.setdefault(profile, len(profile_ids))
 
     preferred = {}
     paid = {}
@@ -173,26 +169,29 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
     proposals = {}
 
     def choose(did, root, fixes):
-        options = domains[did]
-        if root not in options:
+        available = domains[did]
+        if root not in available:
             return None
+        # Only the root's component can be forced to move. Its remaining
+        # domains already include the restrictions of earlier choices.
+        options = {p: available[p] for p in groups[did][root] if p in available}
         # A set changes each remaining installation at most once. Larger
         # budgets therefore have the same feasible sets. Include current
         # restrictions and paid targets even when two scans are identical.
         cap = min(remaining, len(options))
-        sharing = tuple((p, bits & paid[p]) for p, bits in options.items()
-                        if p in paid and bits & paid[p]) if paid else ()
-        key = profiles[did], root, fixes, cap, tuple(options.items()), sharing
+        state = tuple((p, current[did][p], bits, paid.get(p, 0) & bits,
+                       scores.get((did, p))) for p, bits in options.items())
+        key = (root, fixes, cap, horizons[did], deployments[did]["criticality"], state)
         if key in proposals:
             return proposals[key]
-        result = evaluate(did, root, fixes, cap)
+        result = evaluate(did, root, fixes, cap, options)
         # Bound the cache, never the solver. Cached domains are immutable
         # by convention: every extension starts from a fresh copy.
         if len(proposals) < 4096:
             proposals[key] = result
         return result
 
-    def evaluate(did, root, fixes, budget):
+    def evaluate(did, root, fixes, budget, options):
         """Compare the preferred fix with feasible lower-cost alternatives."""
         scale = horizons[did] * deployments[did]["criticality"]
 
@@ -229,7 +228,7 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
         # zero-cost fix takes priority over spending another shared slot.
         floor = 0 if paid.get(root, 0) & fixes else 1
         while budget >= floor:
-            result = find_set(graph, current[did], domains[did], root, fixes,
+            result = find_set(graph, current[did], options, root, fixes,
                               budget, paid, order)
             if result is None:
                 break
@@ -272,8 +271,12 @@ def plan_upgrades(day, slots, deployments, releases, advisories, exposures):
     def commit(did, proposal):
         nonlocal remaining
         _, assignments, rest = proposal
-        domains[did] = rest
+        # The cached result contains just this component. Keep unrelated
+        # packages and constraints local to their own deployment, and
+        # never mutate either dictionary in a reusable proposal.
+        domains[did].update(rest)
         for p, i in sorted(assignments.items()):
+            del domains[did][p]
             bit = 1 << i
             if not paid.get(p, 0) & bit:
                 remaining -= 1

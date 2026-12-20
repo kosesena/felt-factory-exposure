@@ -24,6 +24,7 @@ class Graph:
         self.needs = defaultdict(dict)
         self.available = {}
         self.impossible = set()
+        self.partitions = {}
         # Each incoming range contributes two events. Sweep the destination
         # versions once per pair, instead of comparing every pair of releases.
         reverse = defaultdict(lambda: defaultdict(int))
@@ -81,6 +82,43 @@ class Graph:
                     seen.add(signature)
                     available |= 1 << i
             self.available[p] = available
+
+    def components(self, current):
+        """Partition the scan by version constraints after presence checks.
+
+        The same package names can have different installed versions.
+        Use every release's links here so the partition remains valid as
+        upgrades are selected. Presence-only dependencies are already
+        accounted for by domains() and installations cannot be added.
+        """
+        names = tuple(current)
+        if names in self.partitions:
+            return self.partitions[names]
+
+        neighbours = {p: set() for p in names}
+        for p in names:
+            for q in self.edges[p]:
+                if q in neighbours:
+                    neighbours[p].add(q)
+                    neighbours[q].add(p)
+
+        groups = {}
+        for root in names:
+            if root in groups:
+                continue
+            members = {root}
+            stack = [root]
+            while stack:
+                p = stack.pop()
+                for q in neighbours[p]:
+                    if q not in members:
+                        members.add(q)
+                        stack.append(q)
+            group = tuple(sorted(members))
+            for p in group:
+                groups[p] = group
+        self.partitions[names] = groups
+        return groups
 
     def domains(self, installed):
         """Leave scanned versions eligible to stay put, even after a yank."""
