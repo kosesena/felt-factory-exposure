@@ -1,0 +1,24 @@
+{
+  "workspace": "/Users/kosesena/Desktop/starfield-ready-r5",
+  "sessions": 5,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 3774,
+      "cache_write": 9650029,
+      "cache_read": 661995565,
+      "output": 1831828,
+      "first": "2026-12-20T14:09:14.574Z",
+      "last": "2026-12-21T03:50:32.842Z",
+      "sessions": 3
+    },
+    "gpt-6.3-astra": {
+      "input": 1583646,
+      "cache_write": 0,
+      "cache_read": 128749069,
+      "output": 263957,
+      "first": "2026-12-20T14:10:49.509Z",
+      "last": "2026-12-21T03:50:15.214Z",
+      "sessions": 2
+    }
+  }
+}
