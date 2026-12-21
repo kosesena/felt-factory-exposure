@@ -221,6 +221,8 @@ class State:
         self._derived = {}     # (deployment, seq) -> its exposures worked out
         self._pairs = {}       # (deployment, advisory, seq) -> its runs of exposure
         self._diffs = {}       # a scan that reaches back -> the runs it changed
+        self._flag_cache = {}  # a flag that reaches back -> runs of its advisory
+        self._runners = {}     # package -> deployments that have run it
         self._deltas = {}      # (rewrite, day) -> what it changed in a summary
         self._groups = {}      # deployment id -> see _group_of
         self._groups_day = 0
@@ -370,6 +372,8 @@ class State:
             entry = [day, seq, _dumps(packages), None]
             log = self.scan_log.setdefault(deployment_id, [])
             insort_right(log, entry, key=lambda e: (e[0], e[1]))
+            for ecosystem, name, _ in packages:
+                self._runners.setdefault((ecosystem, name), set()).add(deployment_id)
         elif kind == "C":
             _, deployment_id, day, seq, criticality, windows = row
             self.change_days.setdefault(deployment_id, []).append(day)
@@ -892,6 +896,31 @@ class State:
             self._diffs[index] = diff
         return diff
 
+    def _flag_runs(self, index):
+        """[(deployment, runs)] of a flagged advisory, before it was flagged.
+
+        Only deployments that have run its package can have been exposed, and
+        this is the same whichever day is read, so it is worked out once.
+        """
+        cached = self._flag_cache.get(index)
+        if cached is None:
+            _, seq, _, advisory_id = self.rewrites[index]
+            package = self.advisories[advisory_id]["package"]
+            cached = []
+            for deployment_id in self._runners.get(package, ()):
+                runs = self._pair_runs(deployment_id, advisory_id, seq)
+                if runs:
+                    cached.append((deployment_id, runs))
+            self._flag_cache[index] = cached
+        return cached
+
+    def warm(self, index):
+        """Work out what reading the past before a rewrite will need."""
+        if self.rewrites[index][0] == "scan":
+            self._diff(index)
+        else:
+            self._flag_runs(index)
+
     def derive(self, deployment_id, c=None):
         """advisory -> its runs of exposure, from the requests accepted before c."""
         c = self._norm(c)
@@ -1077,8 +1106,8 @@ class State:
             else:
                 severity = self._severity_at(key, day)
                 count = risk = 0
-                for deployment_id in self.order:
-                    opened = self.open_run_at(deployment_id, key, day, seq)
+                for deployment_id, runs in self._flag_runs(index):
+                    opened = self._open_in(runs, day)
                     if opened is None:
                         continue
                     count += 1

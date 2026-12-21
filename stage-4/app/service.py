@@ -395,6 +395,24 @@ class Service:
             ("GET", ("summary",), ("ops",), None, self._get_summary),
         ]
         self.resume_pending()
+        self.warm()
+
+    def warm(self):
+        """In the background, work out what reading the past will need, a
+        step at a time under the lock so that requests are not held up."""
+        generation = self.store.generation
+
+        def run():
+            index = 0
+            while True:
+                with self.lock:
+                    state = self.store.state
+                    if self.store.generation != generation or index >= len(state.rewrites):
+                        return
+                    state.warm(index)
+                index += 1
+
+        threading.Thread(target=run, daemon=True).start()
 
     def handle(self, method, target, authorization, key, raw):
         """Return (status, response bytes)."""
@@ -423,6 +441,7 @@ class Service:
                 self.store.import_document(document)
                 self.flights.clear()
             self.resume_pending()
+            self.warm()
             return 204, b""
 
         for route_method, pattern, roles, id_kind, handler in self.routes:
