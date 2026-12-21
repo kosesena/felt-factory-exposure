@@ -43,7 +43,7 @@ For the next stage the team copies the previous complete service into a new fold
 
 ## Why split the work?
 
-A rehearsal on the Stage 2 samples gave Sonnet 12 passes in 191 seconds at $0.3708. GLM passed 11 after a retry in 398 seconds at $0.0511. The faster complete result justified the extra cost for Core. Product and Audit use a second model family so that design and independent review bring different assumptions to the work. The [design instructions](mandates/felt-factory-design/SKILL.md) and [workshop](mandates/felt-factory-design/references/workshop.md) accompany the five mandates. Three other referenced design guides were unavailable and unused.
+A rehearsal on the Stage 2 samples gave Sonnet 12 passes in 191 seconds at $0.3708. GLM passed 11 after a retry in 398 seconds at $0.0511. The faster complete result justified the extra cost for Core. Product and Audit use a second model family so that design and independent review bring different assumptions to the work. The [design instructions](mandates/felt-factory-design/SKILL.md) and [workshop](mandates/felt-factory-design/references/workshop.md) accompany the five mandates. Lead reported that three other referenced design guides were outside the disclosed instructions and unused.
 
 ## What the reviewers caught
 
@@ -69,3 +69,11 @@ Lead copied the artwork and prior snapshots forward and relayed file text when P
 Use a fresh room and an empty result repository. Keep the kit, result, inputs and checks under one workspace. Put the design instructions under band-work/inputs/felt-factory-design and supply the relevant artwork in its assets folder. The shipped artwork is available under [stage-4/app/static/art](stage-4/app/static/art/). Use the actual seat handles for mentions. Give Lead the workspace, paths to the ordered briefs and the stage acceptance rule in one dispatch. The first participant message in the export contains the original paths for reference. Replace those paths for a new host.
 
 Verify should store its evidence under band-work/checks/verify and Audit under band-work/checks/audit, outside the result tree. If an agent lacks a permission, record that limitation and route the action to a seat with access. Keep the working revision fixed during review. Preserve any blocked snapshot and its decision alongside the most recent approved tag.
+
+## Design inputs and implementation boundary
+
+Sena chose a consistent visual identity for different applications built by the factory. The [design instructions](mandates/felt-factory-design/SKILL.md), [workshop notes](mandates/felt-factory-design/references/workshop.md) and [31 source PNGs](mandates/felt-factory-design/assets/) were available before implementation. The workshop notes refer to [16 pose studies](mandates/felt-factory-design/references/poses/) from the team's general-purpose animation. They are included for disclosure. They are not runtime frames. Lead reported that the separate art direction, typography and animation guides were not used.
+
+The judged room produced the service and interface code. Lead integrated supplied artwork unchanged. Stage 1 contains no PNGs. Stages 2, 3 and 4 each use the same 17 original images. The [file inventory](docs/design-inputs.md) records which assets shipped. The separate offline preview was adapted after closure and is excluded from this repository. Presentation illustrations and simulated Factory Chat are distinct from the Band transcript.
+
+The export records one human text dispatch in one room. The packaging commits preserve the application trees at `60d788e`. Operations, sample data for the presentation and post-run checks did not change these trees.

@@ -31,4 +31,4 @@ The shipped checks passed on all four snapshots in an isolated packaging run. Th
 - [Stage 4 repair timeline, 27 paired scenarios and load limits](docs/exposure-r5-stage-4.md)
 - [Full Band export](room.json) and [five-session usage report](usage.json)
 
-The packaging commit adds documentation and records after the room closed. All four application directories retain their original contents.
+The packaging commits add documentation and records after the room closed. All four application directories retain their original contents.
