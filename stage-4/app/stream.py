@@ -14,7 +14,13 @@ class Stream:
         self._separator = b""
 
     def add(self, text):
-        chunk = self._packer.compress(self._separator + text.encode("ascii"))
+        self.add_bytes(text.encode("ascii"))
+
+    def add_bytes(self, data):
+        """Add one item, or several already separated by commas."""
+        if not data:
+            return
+        chunk = self._packer.compress(self._separator + data)
         if chunk:
             self._chunks.append(chunk)
         self._separator = b","

@@ -24,6 +24,10 @@ EXPORT_INTERVAL = 0.1  # seconds between export builds, at least
 LATE_SCAN_DAYS = 14    # how many days before the highest a scan may be dated
 WARM_SLICE = 0.003     # seconds of work at a time, in the fill after a restart
 WARM_PAUSE = 0.001     # seconds between slices, for requests to take the lock
+# The fill stops when its time is up, however much is left: what it has not
+# reached is worked out when first read.
+STARTUP_FILL = 20.0    # seconds for the fill after a restart
+IMPORT_BUDGET = 8.0    # seconds from an import's arrival to the end of its fill
 
 
 def _reject_constant(name):
@@ -397,28 +401,36 @@ class Service:
             ("GET", ("summary",), ("ops",), None, self._get_summary),
         ]
         self.resume_pending()
-        self.warm()
+        self.warm(time.monotonic() + STARTUP_FILL)
 
-    def warm(self):
-        """Work out what reading the past will need, before the first read.
+    def warm(self, deadline):
+        """Work out what reading the past will need, before the first read,
+        until `deadline` or until enough is kept.
 
         This is done at startup and during an import, a few milliseconds at a
         time under the lock with a pause between, so that requests meanwhile
-        wait only for one slice, and the lock is not held back from them.
+        wait only for one slice, and the lock is not held back from them. The
+        latest changes come first: recent days are read the most.
         """
         generation = self.store.generation
-        index = 0
+        index = None
         progress = None
-        while True:
+        while time.monotonic() < deadline:
             with self.lock:
                 state = self.store.state
-                if self.store.generation != generation or index >= len(state.rewrites):
+                if self.store.generation != generation:
                     return
-                deadline = time.perf_counter() + WARM_SLICE
-                while index < len(state.rewrites) and time.perf_counter() < deadline:
+                if index is None:
+                    index = len(state.rewrites) - 1
+                slice_end = time.perf_counter() + WARM_SLICE
+                while index >= 0 and time.perf_counter() < slice_end:
+                    if state.full():
+                        return
                     progress = state.warm(index, progress)
                     if progress is None:
-                        index += 1
+                        index -= 1
+                if index < 0:
+                    return
             time.sleep(WARM_PAUSE)
 
     def handle(self, method, target, authorization, key, raw):
@@ -443,12 +455,13 @@ class Service:
         if method == "GET" and parts == ("_test", "export"):
             return 200, self._export()
         if method == "POST" and parts == ("_test", "import"):
+            arrived = time.monotonic()
             document = parse_json(raw)
             with self.lock:
                 self.store.import_document(document)
                 self.flights.clear()
             self.resume_pending()
-            self.warm()
+            self.warm(arrived + IMPORT_BUDGET)
             return 204, b""
 
         for route_method, pattern, roles, id_kind, handler in self.routes:

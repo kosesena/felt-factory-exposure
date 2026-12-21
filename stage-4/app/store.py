@@ -20,11 +20,13 @@ Exports of the stage-1 and stage-2 services are also accepted.
 """
 
 import base64
+import gc
 import hashlib
 import hmac
 import json
 import os
 import zlib
+from contextlib import contextmanager
 
 from app.state import State, upgrade_stage1, upgrade_stage2, upgrade_stage3
 from app.stream import Stream
@@ -60,6 +62,18 @@ def _unpack(text):
     return zlib.decompress(base64.b64decode(text))
 
 
+@contextmanager
+def _bulk():
+    """Loading a whole history makes millions of objects and no cycles:
+    collecting while it is built only costs time."""
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.freeze()
+        gc.enable()
+
+
 def _write_all(fd, data):
     view = memoryview(data)
     while view:
@@ -83,7 +97,8 @@ class Store:
         self.builds = 0         # exports captured so far
         self._export = None     # (build number, version, document)
         if os.path.exists(self.path):
-            self._load()
+            with _bulk():
+                self._load()
         else:
             self.replace(State(), [])
 
@@ -243,15 +258,21 @@ class Store:
         if not hmac.compare_digest(document["mac"], _mac(*signed)):
             raise refused
         # Signed by this service, so its contents can be trusted.
-        data = json.loads(_unpack(state_data))
-        history = []
-        if kind in (FORMAT, STAGE_3_FORMAT):
-            history = json.loads(b"[" + _unpack(document["history"]) + b"]")
-        else:
-            if kind == STAGE_1_FORMAT:
-                data = upgrade_stage1(data)
-            data = upgrade_stage2(data)
-        if kind != FORMAT:
-            data, history = upgrade_stage3(data, history)
-        replies = json.loads(b"[" + _unpack(replies_data) + b"]")
-        self.replace(State.from_snapshot(data, history), replies)
+        with _bulk():
+            data = json.loads(_unpack(state_data))
+            history, history_text = [], None
+            if kind in (FORMAT, STAGE_3_FORMAT):
+                unpacked = _unpack(document["history"])
+                history = json.loads(b"[" + unpacked + b"]")
+                if kind == FORMAT:
+                    history_text = unpacked
+            else:
+                if kind == STAGE_1_FORMAT:
+                    data = upgrade_stage1(data)
+                data = upgrade_stage2(data)
+            if kind != FORMAT:
+                data, history = upgrade_stage3(data, history)
+            replies = json.loads(b"[" + _unpack(replies_data) + b"]")
+            state = State.from_snapshot(data, history, history_text)
+            del history, history_text
+            self.replace(state, replies)

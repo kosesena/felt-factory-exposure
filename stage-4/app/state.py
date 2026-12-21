@@ -31,8 +31,10 @@ read from before a reaching-back change. After one, the deployments or
 advisories it touches are worked out from the logs instead.
 """
 
+import gc
 import json
 from bisect import bisect_left, bisect_right, insort_right
+from functools import lru_cache
 from itertools import accumulate
 
 from app import validate as v
@@ -42,8 +44,28 @@ from app.versions import ECOSYSTEMS, ecosystem_of, parse
 RESET_FIELDS = ("teams", "deployments", "feed_token", "scanner_token", "ops_token")
 # Parsed past records and derived timelines kept for repeated reads.
 _CACHED = 4096
-# How many timelines one step of the background fill works out.
+# How many timelines one step of the fill works out.
 _STEP = 24
+# Caps that keep memory flat on a long history: what is kept past them is
+# worked out again when needed.
+_PAIRS = 120000        # timelines of one deployment and advisory
+_DIFFS = 20000         # what a late scan changed
+_DERIVED = 512         # a whole deployment's timelines
+_FILL_PAIRS = 100000   # the fill stops here, leaving room for reads
+_FILL_DIFFS = 10000
+# Version texts and package names repeat: parse each once, and let every scan
+# that reports one share it, so that a long history stays small in memory.
+_key_of = lru_cache(maxsize=65536)(parse)
+
+
+@lru_cache(maxsize=65536)
+def _value_of(ecosystem, text):
+    return _key_of(ecosystem, text), text
+
+
+@lru_cache(maxsize=4096)
+def _package_of(ecosystem, name):
+    return ecosystem, name
 
 
 def _dumps(value):
@@ -68,11 +90,11 @@ def inside(key, ranges):
 
 
 def _parse_optional(ecosystem, text):
-    return None if text is None else parse(ecosystem, text)
+    return None if text is None else _key_of(ecosystem, text)
 
 
 def _packages_of(rows):
-    return {(e, n): (parse(e, text), text) for e, n, text in rows}
+    return {_package_of(e, n): _value_of(e, text) for e, n, text in rows}
 
 
 def _package_rows(packages):
@@ -368,6 +390,9 @@ class State:
 
     def _add_history(self, row):
         self.history.add(_dumps(row))
+        self._index_history(row)
+
+    def _index_history(self, row):
         kind = row[0]
         if kind == "S":
             _, deployment_id, day, seq, packages = row
@@ -424,7 +449,9 @@ class State:
             ))
 
     @classmethod
-    def from_snapshot(cls, data, history):
+    def from_snapshot(cls, data, history, history_text=None):
+        """`history_text`, if given, is the rows of `history` as they arrived,
+        comma separated: kept as one piece instead of written out again."""
         state = cls()
         state.day = data["day"]
         state.floor = data["floor"]
@@ -458,8 +485,13 @@ class State:
         state.pending = {record["day"]: record for record in data.get("pending", [])}
         for deployment_id, advisory_id, opened in data.get("seeds", []):
             state.seeds.setdefault(deployment_id, {})[advisory_id] = opened
-        for row in history:
-            state._add_history(row)
+        if history_text is None:
+            for row in history:
+                state._add_history(row)
+        else:
+            state.history.add_bytes(history_text)
+            for row in history:
+                state._index_history(row)
         if not history:
             for deployment_id, advisory_id, start, until in data.get("accepts", []):
                 state.accepts.setdefault((deployment_id, advisory_id), []).append(
@@ -478,6 +510,11 @@ class State:
         if day > self.day:
             self._close_day()
             self._add_history(["P", self.seq, day])
+            # Keep collection pauses from growing with the history: set what
+            # has built up aside, once per day. It holds no cycles worth
+            # finding, and the young garbage is collected first.
+            gc.collect(1)
+            gc.freeze()
         getattr(self, "_apply_" + event["type"])(event)
         self.day = max(self.day, day)
 
@@ -722,7 +759,11 @@ class State:
             # scan's day stays as it was.
             after = dict(before)
             for advisory_id in self._reached(deployment_id, self.seq):
-                runs = self._pair_runs(deployment_id, advisory_id, None)
+                # Everything accepted so far, so no copies and nothing kept.
+                runs = self._runs(
+                    log, self.defs[advisory_id], self.advisories[advisory_id]["package"]
+                )
+                self._seed(deployment_id, advisory_id, runs)
                 now = next((run[0] for run in runs if run[1] is None), None)
                 if now is None:
                     after.pop(advisory_id, None)
@@ -859,7 +900,7 @@ class State:
             package = self.advisories[advisory_id]["package"]
             runs = self._runs(scans, defs, package) if defs else []
             self._seed(deployment_id, advisory_id, runs)
-            if len(self._pairs) >= 200000:
+            if len(self._pairs) >= _PAIRS:
                 self._pairs.clear()
             self._pairs[key] = runs
         return runs
@@ -906,8 +947,17 @@ class State:
                 after = self._pair_runs(deployment_id, advisory_id, seq + 1)
                 if before != after:
                     diff[advisory_id] = (before, after)
-            self._diffs[index] = diff
+            self._keep_diff(index, diff)
         return diff
+
+    def _keep_diff(self, index, diff):
+        if len(self._diffs) >= _DIFFS:
+            self._diffs.clear()
+        self._diffs[index] = diff
+
+    def full(self):
+        """Whether the fill has kept as much as it should."""
+        return len(self._diffs) >= _FILL_DIFFS or len(self._pairs) >= _FILL_PAIRS
 
     def _flag_runs(self, index):
         """[(deployment, runs)] of a flagged advisory, before it was flagged.
@@ -944,7 +994,7 @@ class State:
                     diff[advisory_id] = (before, after)
             progress[1] = position + _STEP
             if progress[1] >= len(found):
-                self._diffs[index] = diff
+                self._keep_diff(index, diff)
                 return None
             return progress
         if index in self._flag_cache:
@@ -983,7 +1033,7 @@ class State:
                         result[advisory_id] = runs
         for advisory_id, runs in result.items():
             self._seed(deployment_id, advisory_id, runs)
-        if len(self._derived) >= _CACHED:
+        if len(self._derived) >= _DERIVED:
             self._derived.clear()
         self._derived[(deployment_id, c)] = result
         return result
