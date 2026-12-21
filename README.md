@@ -1,18 +1,26 @@
 # The Felt Factory
 
+> AI-assisted working draft based on Sena’s notes and the Band record. Pending the participant’s own final text.
+
 Sena Köse · Dark Factory Hackathon · Exposure · R5
+
+I care as much about the interface as I do about the reliability of the factory behind it. When the problem changes, I want people to recognize the same workshop and crew, and to understand how the story continues. In Exposure, that means being able to follow one risk from a star in Galaxy to a decision in the Control Room.
+
+**R5 means Run 5**, the fifth Exposure run. I selected this run for judging. Each stage is a milestone within that run.
 
 The service tracks software exposures, prioritizes upgrades and lets operators inspect what the system knew on a given day. Five Band agents built four snapshots. **Stage 3 is the highest stage both reviewers approved.** They blocked Stage 4 on revision `60d788e` after six repairs. Concurrent historical queries exceeded the latency and memory limits.
 
 ## For the Judges
 
-Five agents worked in one Band room from a single human brief. Start with the `stage-3` tag, the last release both reviewers approved. The four application directories preserve the room’s final revision, `60d788e`.
+I’d start with [Stage 3](stage-3/RUN.md). Open Galaxy, choose a star and follow the selected exposure into the Control Room. Compare what the crew says with the underlying record. The crew chat is a simulation. The five agents’ actual decisions are in the [Band export](room.json).
+
+Five agents worked in one Band room from a single human brief. The `stage-3` tag marks the last release both reviewers approved. The four application directories preserve the room’s final revision, `60d788e`.
 
 | Review question | Evidence |
 |---|---|
 | How can I run the approved product? | Follow [Stage 3 startup instructions](stage-3/RUN.md) and check `/health`. The dashboard uses the ops token from a fleet reset. |
 | How did the agents catch a problem? | In the [room export](room.json), search for `8.33` and compare the [Stage 3 timeline](docs/exposure-r5.md). Audit requested an HTTP retest. Verify reproduced the delay. Core and Product repaired it. |
-| Why did the team block Stage 4? | [Loss fell 63.61% across 27 paired scenarios](docs/exposure-r5-stage-4.md#how-much-loss-did-the-planner-avoid), but the [heavy load test](docs/exposure-r5-stage-4.md#where-the-service-hit-its-limit) exhausted memory after 13 of 50 reads completed. Search the export for `CLOSED BLOCK` to see Lead’s decision. |
+| Why did the team block Stage 4? | [Loss fell 63.61% across 27 paired scenarios](docs/exposure-r5-stage-4.md#how-much-loss-did-the-planner-avoid), but the [heavy load test](docs/exposure-r5-stage-4.md#where-the-service-hit-its-limit) completed only 13 of 50 reads before the service ran out of memory. Search the export for `CLOSED BLOCK` to see Lead’s decision. |
 | What was supplied before the run? | Review the [seat instructions](mandates/), [visual inputs](docs/design-inputs.md), [factory setup and cost](FACTORY.md) and [five-session usage](usage.json). |
 
 ## Run a snapshot
