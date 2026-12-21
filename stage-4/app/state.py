@@ -42,6 +42,8 @@ from app.versions import ECOSYSTEMS, ecosystem_of, parse
 RESET_FIELDS = ("teams", "deployments", "feed_token", "scanner_token", "ops_token")
 # Parsed past records and derived timelines kept for repeated reads.
 _CACHED = 4096
+# How many timelines one step of the background fill works out.
+_STEP = 24
 
 
 def _dumps(value):
@@ -877,8 +879,19 @@ class State:
         changed = []
         for package in mine.keys() | previous.keys():
             a, b = mine.get(package), previous.get(package)
-            if (None if a is None else a[0]) != (None if b is None else b[0]):
-                changed.extend(self.by_package.get(package, ()))
+            new = None if a is None else a[0]
+            old = None if b is None else b[0]
+            if new == old:
+                continue
+            for advisory_id in self.by_package.get(package, ()):
+                # Unless one of the two versions is inside a range the
+                # advisory has had, it holds in neither case and nothing moves.
+                if any(
+                    key is not None and inside(key, entry[4])
+                    for entry in self.defs.get(advisory_id, ())
+                    for key in (new, old)
+                ):
+                    changed.append(advisory_id)
         return changed
 
     def _diff(self, index):
@@ -914,12 +927,41 @@ class State:
             self._flag_cache[index] = cached
         return cached
 
-    def warm(self, index):
-        """Work out what reading the past before a rewrite will need."""
-        if self.rewrites[index][0] == "scan":
-            self._diff(index)
-        else:
-            self._flag_runs(index)
+    def warm(self, index, progress=None):
+        """One small step towards working out what reading the past before
+        a rewrite will need: what to pass in next time, or None when done."""
+        what, seq, _, key = self.rewrites[index]
+        if what == "scan":
+            if index in self._diffs:
+                return None
+            if progress is None:
+                progress = [self._reached(key, seq), 0, {}]
+            found, position, diff = progress
+            for advisory_id in found[position:position + _STEP]:
+                before = self._pair_runs(key, advisory_id, seq)
+                after = self._pair_runs(key, advisory_id, seq + 1)
+                if before != after:
+                    diff[advisory_id] = (before, after)
+            progress[1] = position + _STEP
+            if progress[1] >= len(found):
+                self._diffs[index] = diff
+                return None
+            return progress
+        if index in self._flag_cache:
+            return None
+        if progress is None:
+            package = self.advisories[key]["package"]
+            progress = [sorted(self._runners.get(package, ())), 0, []]
+        found, position, runs = progress
+        for deployment_id in found[position:position + _STEP]:
+            pair = self._pair_runs(deployment_id, key, seq)
+            if pair:
+                runs.append((deployment_id, pair))
+        progress[1] = position + _STEP
+        if progress[1] >= len(found):
+            self._flag_cache[index] = runs
+            return None
+        return progress
 
     def derive(self, deployment_id, c=None):
         """advisory -> its runs of exposure, from the requests accepted before c."""

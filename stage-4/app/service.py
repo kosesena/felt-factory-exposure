@@ -22,6 +22,8 @@ _LIMIT = re.compile(r"[0-9]{1,9}")
 _DAY = re.compile(r"[0-9]{1,4000}")
 EXPORT_INTERVAL = 0.1  # seconds between export builds, at least
 LATE_SCAN_DAYS = 14    # how many days before the highest a scan may be dated
+WARM_SLICE = 0.003     # seconds of work at a time, in the fill after a restart
+WARM_PAUSE = 0.001     # seconds between slices, for requests to take the lock
 
 
 def _reject_constant(name):
@@ -398,21 +400,26 @@ class Service:
         self.warm()
 
     def warm(self):
-        """In the background, work out what reading the past will need, a
-        step at a time under the lock so that requests are not held up."""
+        """Work out what reading the past will need, before the first read.
+
+        This is done at startup and during an import, a few milliseconds at a
+        time under the lock with a pause between, so that requests meanwhile
+        wait only for one slice, and the lock is not held back from them.
+        """
         generation = self.store.generation
-
-        def run():
-            index = 0
-            while True:
-                with self.lock:
-                    state = self.store.state
-                    if self.store.generation != generation or index >= len(state.rewrites):
-                        return
-                    state.warm(index)
-                index += 1
-
-        threading.Thread(target=run, daemon=True).start()
+        index = 0
+        progress = None
+        while True:
+            with self.lock:
+                state = self.store.state
+                if self.store.generation != generation or index >= len(state.rewrites):
+                    return
+                deadline = time.perf_counter() + WARM_SLICE
+                while index < len(state.rewrites) and time.perf_counter() < deadline:
+                    progress = state.warm(index, progress)
+                    if progress is None:
+                        index += 1
+            time.sleep(WARM_PAUSE)
 
     def handle(self, method, target, authorization, key, raw):
         """Return (status, response bytes)."""
