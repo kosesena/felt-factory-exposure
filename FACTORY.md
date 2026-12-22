@@ -1,6 +1,6 @@
 # The Felt Factory
 
-> AI-assisted working draft based on Sena’s notes and the Band record. Pending the participant’s own final text.
+> Written with AI assistance from Sena’s notes and the Band record.
 
 Sena Köse · Exposure R5 · Factory design
 
