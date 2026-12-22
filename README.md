@@ -1,12 +1,28 @@
 # The Felt Factory
 
-> The section “In my own words” is mine, translated from Turkish. The tables, commands and captions below it were compiled for me from the Band record. See the note in [FACTORY](FACTORY.md).
+> I used AI to draft the introduction from my own notes in Turkish and reviewed the English text. The tables, commands and captions below it were compiled for me from the Band record. See the note in [FACTORY](FACTORY.md).
 
 Sena Köse · Dark Factory Hackathon · Exposure · R5
 
-## In my own words
+## Why I built The Felt Factory
 
-I built this factory to find security risks, in line with the task we were given. What I want from a factory is not only that it is technically solid. It matters just as much to me that its interface is equally solid. Every problem should feel as if it came out of the same story, and it should feel like the solutions all come from the same factory.
+When I started this hackathon, I kept asking myself a question. If I gave the same factory ten completely different problems, would I recognize its work every single time?
+
+For me, a factory should have an identity. I wanted every product it creates to feel like it belongs to the same universe, even when the problems it solves are entirely different.
+
+That is how The Felt Factory was born.
+
+I chose felt characters because I wanted to bring warmth and personality into a highly technical problem. Each character has a responsibility, a way of thinking and a place in the factory. Together, they make an otherwise invisible process easier to understand.
+
+I care deeply about how a product works and how it feels to use. I wanted my agents to share that attention to detail.
+
+One of the things I learned during this hackathon was how difficult it is to give agents enough freedom to make their own decisions while maintaining a consistent identity and high engineering standards.
+
+I also learned to appreciate the moments when my factory refused to ship. Building a team that can recognize its own mistakes, challenge its decisions and stop when something is wrong became one of the most meaningful parts of this project.
+
+I wanted to build a factory I could trust enough to leave running overnight, and whose work I would recognize in the morning.
+
+**One Factory. Infinite Galaxies.**
 
 ## Reference
 
