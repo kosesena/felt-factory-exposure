@@ -1,6 +1,6 @@
 # The Felt Factory
 
-> “In my own words” is mine, translated from Turkish with AI. I prepared the rest with AI assistance, from my notes and the Band record.
+> “In my own words” is mine, translated from Turkish. The rest was drafted for me from my notes and the Band record. See the note in [FACTORY](FACTORY.md).
 
 Sena Köse · Dark Factory Hackathon · Exposure · R5
 
