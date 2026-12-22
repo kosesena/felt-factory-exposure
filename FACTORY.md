@@ -88,6 +88,10 @@ Verify should store its evidence under band-work/checks/verify and Audit under b
 
 The [design instructions](mandates/felt-factory-design/SKILL.md), [workshop notes](mandates/felt-factory-design/references/workshop.md) and [31 source PNGs](mandates/felt-factory-design/assets/) were available before implementation. The workshop notes refer to [16 pose studies](mandates/felt-factory-design/references/poses/) from the team's general-purpose animation. They are included for disclosure. They are not runtime frames. Lead reported that the separate art direction, typography and animation guides were not used.
 
+On 17 December an organizer answered our questions in the event Discord. A design skill is allowed if it does nothing specific to the challenge and is included in the submission. Images are allowed if they say nothing about the challenge and are included with the skill. All code must originate in the judged room, and all of this must be documented here.
+
+Our design skill and Product's mandate go further than a visual style. They name three views, Control Room, Star Factory and Galaxy, and describe how they connect. The seats did not invent that structure. The organizer's answer did not address named views, so we disclose them here for the judges to weigh. The instructions do not mention the challenge, and the seats wrote all of the interface code in the judged room.
+
 The judged room produced the service and interface code. Lead integrated supplied artwork unchanged. Stage 1 contains no PNGs. Stages 2, 3 and 4 each use the same 17 original images. The [file inventory](docs/design-inputs.md) records which assets shipped. The separate offline preview was adapted after closure and is excluded from this repository. Presentation illustrations and simulated Factory Chat are distinct from the Band transcript.
 
 The export records one human text dispatch in one room. The packaging commits preserve the application trees at `60d788e`. Operations, sample data for the presentation and post-run checks did not change these trees.

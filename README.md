@@ -23,6 +23,18 @@ Five agents worked in one Band room from a single human brief. The `stage-3` tag
 | Why did the team block Stage 4? | [Loss fell 63.61% across 27 paired scenarios](docs/exposure-r5-stage-4.md#how-much-loss-did-the-planner-avoid), but the [heavy load test](docs/exposure-r5-stage-4.md#where-the-service-hit-its-limit) completed only 13 of 50 reads before the service ran out of memory. Search the export for `CLOSED BLOCK` to see Lead’s decision. |
 | What was supplied before the run? | Review the [seat instructions](mandates/), [visual inputs](docs/design-inputs.md), [factory setup and cost](FACTORY.md) and [five-session usage](usage.json). |
 
+## The interface the agents built
+
+Product wrote the interface in the judged room, using the supplied artwork and design instructions. The screens below show the application with sample data.
+
+| Entry | Galaxy |
+|---|---|
+| ![Entry screen with the five felt workers](docs/images/entrance.png) | ![Galaxy, where each star is an open exposure](docs/images/galaxy.png) |
+| **Control Room** | **Star Factory** |
+| ![Control Room with the simulated crew chat](docs/images/control.png) | ![Star Factory with the five workers at one belt](docs/images/factory.png) |
+
+**What the design instructions fixed in advance:** the visual identity and three named views, Control Room, Star Factory and Galaxy. The [design disclosure](FACTORY.md#design-inputs-and-implementation-boundary) explains what an organizer confirmed about design skills and what we did not ask.
+
 ## Run a snapshot
 
 Each folder is self-contained. Follow its RUN.md for the Docker build and startup instructions. Times below are local to Istanbul on 20–21 December 2026.
@@ -42,6 +54,10 @@ python -m harness run --repo "$RESULT" --track exposure --all --mode isolated --
 ```
 
 The shipped checks passed on all four snapshots in an isolated packaging run. The team's additional tests exposed the Stage 4 failure. These are local results. The organizers determine the official score.
+
+## A later run: R7
+
+I ran the factory again on 21–22 December. R7 has its own room and code, and none of it is in this repository. Both reviewers approved all four R7 stages, and its Stage 4 stayed within the 3 GiB memory limit where R5 ran out. Its planner was much weaker. On the same three simulated Stage 4 quarters, R7 lost between 2.1 and 2.6 times as much as R5. **R5 is the run I am submitting.**
 
 ## Inspect the evidence
 
