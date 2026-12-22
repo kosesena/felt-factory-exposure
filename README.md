@@ -1,6 +1,6 @@
 # The Felt Factory
 
-> Written with AI assistance from Sena’s notes and the Band record.
+> I prepared this text with AI assistance, from my notes and the Band record.
 
 Sena Köse · Dark Factory Hackathon · Exposure · R5
 
@@ -8,13 +8,13 @@ I care as much about the interface as I do about the reliability of the factory 
 
 **R5 means Run 5**, the fifth Exposure run. I selected this run for judging. Each stage is a milestone within that run.
 
-The service tracks software exposures, prioritizes upgrades and lets operators inspect what the system knew on a given day. Five Band agents built four snapshots. **Stage 3 is the highest stage both reviewers approved.** They blocked Stage 4 on revision `60d788e` after six repairs. Concurrent historical queries exceeded the latency and memory limits.
+My factory built a service that tracks software exposures, prioritizes upgrades and lets operators inspect what the system knew on a given day. Five Band agents built it in four snapshots. **Stage 3 is the highest stage both reviewers approved.** They blocked Stage 4 on revision `60d788e` after six repairs. Concurrent historical queries exceeded the latency and memory limits.
 
 ## For the Judges
 
 I’d start with [Stage 3](stage-3/RUN.md). Open Galaxy, choose a star and follow the selected exposure into the Control Room. Compare what the crew says with the underlying record. The crew chat is a simulation. The five agents’ actual decisions are in the [Band export](room.json).
 
-Five agents worked in one Band room from a single human brief. The `stage-3` tag marks the last release both reviewers approved. The four application directories preserve the room’s final revision, `60d788e`.
+I gave the five agents one brief in one Band room, and that was the only human message. The `stage-3` tag marks the last release both reviewers approved. The four application directories preserve the room’s final revision, `60d788e`.
 
 | Review question | Evidence |
 |---|---|
@@ -25,7 +25,7 @@ Five agents worked in one Band room from a single human brief. The `stage-3` tag
 
 ## The interface the agents built
 
-Product wrote the interface in the judged room, using the supplied artwork and design instructions. The screens below show the application with sample data.
+I supplied the artwork and the design instructions. Product wrote the interface in the judged room. The screens below show the application with sample data.
 
 | Entry | Galaxy |
 |---|---|
@@ -33,7 +33,7 @@ Product wrote the interface in the judged room, using the supplied artwork and d
 | **Control Room** | **Star Factory** |
 | ![Control Room with the simulated crew chat](docs/images/control.png) | ![Star Factory with the five workers at one belt](docs/images/factory.png) |
 
-**What the design instructions fixed in advance:** the visual identity and three named views, Control Room, Star Factory and Galaxy. The [design disclosure](FACTORY.md#design-inputs-and-implementation-boundary) explains what an organizer confirmed about design skills and what we did not ask.
+**What I fixed in advance through the design instructions:** the visual identity and three named views, Control Room, Star Factory and Galaxy. The [design disclosure](FACTORY.md#design-inputs-and-implementation-boundary) explains what an organizer confirmed about design skills and what I did not ask.
 
 ## Run a snapshot
 
@@ -53,7 +53,7 @@ python -m harness check "$RESULT" --track exposure
 python -m harness run --repo "$RESULT" --track exposure --all --mode isolated --out ../isolated-review
 ```
 
-The shipped checks passed on all four snapshots in an isolated packaging run. The team's additional tests exposed the Stage 4 failure. These are local results. The organizers determine the official score.
+The shipped checks passed on all four snapshots in an isolated packaging run. My agents' additional tests exposed the Stage 4 failure. These are local results. The organizers determine the official score.
 
 ## A later run: R7
 

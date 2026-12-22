@@ -1,6 +1,6 @@
 # The Felt Factory
 
-> Written with AI assistance from Sena’s notes and the Band record.
+> I prepared this text with AI assistance, from my notes and the Band record.
 
 Sena Köse · Exposure R5 · Factory design
 
@@ -49,7 +49,7 @@ For the next stage the team copies the previous complete service into a new fold
 
 ## Why split the work?
 
-A rehearsal on the Stage 2 samples gave Sonnet 12 passes in 191 seconds at $0.3708. GLM passed 11 after a retry in 398 seconds at $0.0511. The faster complete result justified the extra cost for Core. Product and Audit use a second model family so that design and independent review bring different assumptions to the work. The [design instructions](mandates/felt-factory-design/SKILL.md) and [workshop](mandates/felt-factory-design/references/workshop.md) accompany the five mandates. Lead reported that three other referenced design guides were outside the disclosed instructions and unused.
+In my rehearsal on the Stage 2 samples, Sonnet got 12 passes in 191 seconds at $0.3708. GLM passed 11 after a retry in 398 seconds at $0.0511. The faster complete result justified the extra cost for Core. I put Product and Audit on a second model family so that design and independent review bring different assumptions to the work. The [design instructions](mandates/felt-factory-design/SKILL.md) and [workshop](mandates/felt-factory-design/references/workshop.md) accompany the five mandates. Lead reported that three other referenced design guides were outside the disclosed instructions and unused.
 
 ## What the reviewers caught
 
@@ -59,11 +59,11 @@ Stage 4 tested the difference between when something happened and when the servi
 
 ## What I would change after Run 5
 
-I would test concurrent history reads against the memory limit as soon as the first historical query works. Passing 5,488 requests gave us useful evidence about the answers. It still took a separate load test to find out how few people could read a large history at once.
+I would test concurrent history reads against the memory limit as soon as the first historical query works. Passing 5,488 requests gave me useful evidence about the answers. It still took a separate load test to find out how few people could read a large history at once.
 
 ## Why I switched from OpenRouter to subscriptions
 
-In the previous Exposure run, R4, we recorded eight OpenRouter credit errors across Lead and Verify. I wanted to reduce the chance of an overnight interruption and make spending easier to plan. In R5, Lead, Core and Verify shared Claude Max access. Product and Audit used Codex through ChatGPT. Shared quotas still applied. The models and work changed too, so I cannot attribute the outcome to that switch or claim savings.
+In my previous Exposure run, R4, I recorded eight OpenRouter credit errors across Lead and Verify. I wanted to reduce the chance of an overnight interruption and make spending easier to plan. In R5, Lead, Core and Verify shared Claude Max access. Product and Audit used Codex through ChatGPT. Shared quotas still applied. The models and work changed too, so I cannot attribute the outcome to that switch or claim savings.
 
 ## Time and cost
 
@@ -88,9 +88,9 @@ Verify should store its evidence under band-work/checks/verify and Audit under b
 
 The [design instructions](mandates/felt-factory-design/SKILL.md), [workshop notes](mandates/felt-factory-design/references/workshop.md) and [31 source PNGs](mandates/felt-factory-design/assets/) were available before implementation. The workshop notes refer to [16 pose studies](mandates/felt-factory-design/references/poses/) from the team's general-purpose animation. They are included for disclosure. They are not runtime frames. Lead reported that the separate art direction, typography and animation guides were not used.
 
-On 17 December an organizer answered our questions in the event Discord. A design skill is allowed if it does nothing specific to the challenge and is included in the submission. Images are allowed if they say nothing about the challenge and are included with the skill. All code must originate in the judged room, and all of this must be documented here.
+On 17 December an organizer answered my questions in the event Discord. A design skill is allowed if it does nothing specific to the challenge and is included in the submission. Images are allowed if they say nothing about the challenge and are included with the skill. All code must originate in the judged room, and all of this must be documented here.
 
-Our design skill and Product's mandate go further than a visual style. They name three views, Control Room, Star Factory and Galaxy, and describe how they connect. The seats did not invent that structure. The organizer's answer did not address named views, so we disclose them here for the judges to weigh. The instructions do not mention the challenge, and the seats wrote all of the interface code in the judged room.
+My design skill and Product's mandate go further than a visual style. They name three views, Control Room, Star Factory and Galaxy, and describe how they connect. The seats did not invent that structure. The organizer's answer did not address named views, so I disclose them here for the judges to weigh. The instructions do not mention the challenge, and the seats wrote all of the interface code in the judged room.
 
 The judged room produced the service and interface code. Lead integrated supplied artwork unchanged. Stage 1 contains no PNGs. Stages 2, 3 and 4 each use the same 17 original images. The [file inventory](docs/design-inputs.md) records which assets shipped. The separate offline preview was adapted after closure and is excluded from this repository. Presentation illustrations and simulated Factory Chat are distinct from the Band transcript.
 
