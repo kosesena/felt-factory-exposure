@@ -1,8 +1,14 @@
 # The Felt Factory
 
-> I prepared this text with AI assistance, from my notes and the Band record.
+> “In my own words” is mine, translated from Turkish with AI. I prepared the rest with AI assistance, from my notes and the Band record.
 
 Sena Köse · Dark Factory Hackathon · Exposure · R5
+
+## In my own words
+
+I built this factory to find security risks, in line with the task we were given. What I want from a factory is not only that it is technically solid. It matters just as much to me that its interface is equally solid. Every problem should feel as if it came out of the same story, and it should feel like the solutions all come from the same factory.
+
+## The run I am submitting
 
 I care as much about the interface as I do about the reliability of the factory behind it. When the problem changes, I want people to recognize the same workshop and crew, and to understand how the story continues. In Exposure, that means being able to follow one risk from a star in Galaxy to a decision in the Control Room.
 
