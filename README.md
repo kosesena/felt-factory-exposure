@@ -1,8 +1,14 @@
 # The Felt Factory
 
-> I used AI to draft the introduction from my own notes in Turkish and reviewed the English text. The tables, commands and captions below it were compiled for me from the Band record. See the note in [FACTORY](FACTORY.md).
-
 Sena Köse · Dark Factory Hackathon · Exposure · R5
+
+Five AI agents built a dashboard that shows which deployments run vulnerable software, when fixes are due, and which upgrades to prioritize.
+
+[Try the Stage 3 demo](#try-the-stage-3-demo) · [Explore the factory](FACTORY.md) · [Review the evidence](#inspect-the-evidence)
+
+![The Control Room with five felt characters and a simulated conversation about a selected exposure](docs/images/control.png)
+
+*Control Room with sample data. The crew chat is simulated. The [Band transcript](room.json) records the agents’ actual work.*
 
 ## Why I built The Felt Factory
 
@@ -23,6 +29,49 @@ I also learned to appreciate the moments when my factory refused to ship. Buildi
 I wanted to build a factory I could trust enough to leave running overnight, and whose work I would recognize in the morning.
 
 **One Factory. Infinite Galaxies.**
+
+> I used AI to draft the introduction from my own notes in Turkish and reviewed the English text. AI also helped prepare the tables, captions and local demo instructions. See the note in [FACTORY](FACTORY.md).
+
+## Try the Stage 3 demo
+
+Stage 3 is the latest version both reviewers approved. This example creates a disposable fleet with one deployment, `gateway`, running `libz` 1.0.0. Advisory `A1` affects that version.
+
+From the repository root, start a fresh container with Docker.
+
+```sh
+docker build -t felt-r5-readme:stage3 ./stage-3
+docker run --rm -d --name felt-r5-demo-local -p 127.0.0.1:18085:8080 felt-r5-readme:stage3
+```
+
+<details>
+<summary><strong>Load the sample fleet</strong> · Run this block in Bash with curl installed</summary>
+
+Use only the fresh container above. The reset replaces all data in the target instance. All tokens below are local demo values.
+
+```bash
+(
+set -e
+base=http://127.0.0.1:18085
+curl -fsS "$base/health"
+curl -fsS "$base/_test/reset" -H 'Content-Type: application/json' \
+  -d '{"teams":[{"team_id":"t1","token":"demo-team"}],"deployments":[{"deployment_id":"gateway","team_id":"t1","criticality":3,"windows":[0,3]}],"feed_token":"demo-feed","scanner_token":"demo-scan","ops_token":"demo-ops"}'
+post_demo() {
+  curl -fsS "$base/$1" -H "Authorization: Bearer $2" \
+    -H "Idempotency-Key: $3" -H 'Content-Type: application/json' -d "$4"
+}
+post_demo releases demo-feed r1 '{"package":"libz","version":"1.0.0","day":0}'
+post_demo releases demo-feed r2 '{"package":"libz","version":"1.2.0","day":0}'
+post_demo advisories demo-feed a1 '{"advisory_id":"A1","package":"libz","ranges":[{"introduced":"1.0.0","fixed":"1.2.0"}],"severity":75,"likelihood":120,"day":0}'
+post_demo deployments/gateway/scans demo-scan s1 '{"day":0,"packages":[{"package":"libz","version":"1.0.0"}]}'
+curl -fsS "$base/summary" -H 'Authorization: Bearer demo-ops'
+)
+```
+
+</details>
+
+Open the [local dashboard](http://127.0.0.1:18085/dashboard), enter **demo-ops** and choose **Open fleet**. Expect **1 open exposure** and a **risk score of 225**. Open **Galaxy** and select the star to see the crew discuss the exposure in **Control Room**.
+
+When finished, run `docker stop felt-r5-demo-local` to remove the demo container.
 
 ## Reference
 
@@ -47,8 +96,8 @@ I wanted to build a factory I could trust enough to leave running overnight, and
 | Entry | Galaxy |
 |---|---|
 | ![Entry screen with the five felt workers](docs/images/entrance.png) | ![Galaxy, where each star is an open exposure](docs/images/galaxy.png) |
-| **Control Room** | **Star Factory** |
-| ![Control Room with the simulated crew chat](docs/images/control.png) | ![Star Factory with the five workers at one belt](docs/images/factory.png) |
+
+![Star Factory with the five workers at one belt](docs/images/factory.png)
 
 ## Run a snapshot
 
