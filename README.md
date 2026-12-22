@@ -57,7 +57,9 @@ The shipped checks passed on all four snapshots in an isolated packaging run. Th
 
 ## A later run: R7
 
-I ran the factory again on 21–22 December. R7 has its own room and code, and none of it is in this repository. Both reviewers approved all four R7 stages, and its Stage 4 stayed within the 3 GiB memory limit where R5 ran out. Its planner was much weaker. On the same three simulated Stage 4 quarters, R7 lost between 2.1 and 2.6 times as much as R5. **R5 is the run I am submitting.**
+I ran the factory again on 21–22 December. R7 has its own room and code, and none of it is in this repository. Both reviewers approved all four R7 stages, and its Stage 4 stayed within the 3 GiB memory limit where R5 ran out. Its planner was much weaker. On the same three simulated Stage 4 quarters, R7 lost between 2.1 and 2.6 times as much as R5.
+
+**Why I am submitting R5.** The planner decides which risks get fixed first, and R5's planner avoids far more loss. I also prefer its interface, where I can follow one risk from a star in Galaxy to the Control Room. The trade-off is reliability: R5's Stage 4 was blocked because it ran out of memory under heavy load, while R7 passed that stage.
 
 ## Inspect the evidence
 
